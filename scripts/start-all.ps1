@@ -29,4 +29,4 @@ Write-Host "  ATEM Bridge:  http://127.0.0.1:8090" -ForegroundColor Gray
 Write-Host "  Backend API:  http://localhost:8000" -ForegroundColor Gray
 Write-Host "  Frontend:     http://localhost:5173" -ForegroundColor Gray
 Write-Host "  API Docs:     http://localhost:8000/docs" -ForegroundColor Gray
-Write-Host "  Ollama check: http://localhost:8000/health/ollama (inference; allow up to 120s by default)" -ForegroundColor Gray
+Write-Host "  Ollama check: http://localhost:8000/health/ollama (inference; allow up to 480s by default)" -ForegroundColor Gray

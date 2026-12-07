@@ -65,7 +65,7 @@ def test_settings_defaults_and_removed_provider(clean_settings_env):
     assert config.ollama_base_url == ""
     assert config.ollama_reasoning is False
     assert config.ollama_num_ctx == 16384
-    assert config.llm_timeout_seconds == 120
+    assert config.llm_timeout_seconds == 480
     assert not any(key.startswith("anthropic_") for key in config.model_dump())
     assert not hasattr(config, "anthropic_api_key")
 

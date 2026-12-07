@@ -100,7 +100,7 @@ OLLAMA_VISION_MODEL=qwen3.8:latest
 OLLAMA_NUM_CTX=16384
 OLLAMA_KEEP_ALIVE=10m
 OLLAMA_REASONING=false
-LLM_TIMEOUT_SECONDS=120
+LLM_TIMEOUT_SECONDS=480
 LLM_MAX_TOKENS=1024
 LLM_TEMPERATURE=0.0
 ```
@@ -122,7 +122,7 @@ call; `GET /health/ollama` shows what it found under `discovery`. Details:
 Check `GET /health/ollama` or run
 [backend/scripts/test_ollama.py](backend/scripts/test_ollama.py) from the backend
 directory with the backend environment. This is an inference check, not just
-liveness; allow up to 120 seconds. `GET /health` does not invoke the model.
+liveness; allow up to 480 seconds. `GET /health` does not invoke the model.
 
 RAG embeddings remain separate: optional `VOYAGE_API_KEY` enables the independent
 paid Voyage provider. Existing Nomic/hashed settings are unchanged; Nomic may need
@@ -183,9 +183,10 @@ pip install -r requirements.txt
     (e.g. `192.168.4`), or pin `OLLAMA_BASE_URL` (turns discovery off).
 - Run `ollama list` on the EasyWorship PC for the exact configured tag.
 - Check `/health/ollama` for failure details. A successful liveness check
-    does not prove inference works. Cold model loads may need the full 120 seconds.
-- The assistant chat timeout is 130 seconds; align it and any proxy timeout if
-    increasing the backend budget. A timed-out chat is not automatically retried.
+    does not prove inference works. Cold model loads may need the full 480 seconds.
+- The backend inference budget is 480 seconds; assistant chat allows 510 seconds
+    for transport overhead. Any reverse proxy must allow at least 510 seconds.
+    A timed-out chat is not automatically retried.
 - Keep manual controls available; do not enable autonomous mode to diagnose AI.
 
 ### Backend refuses to start: "Refusing non-mock startup"

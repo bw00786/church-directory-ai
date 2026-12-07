@@ -161,7 +161,7 @@ decisions use `get_fast_llm()` in JSON mode with a bounded invocation. The
 availability. Other machines need a matching provisioned tag or an explicit
 compatible override. Ollama runs on the EasyWorship PC: `OLLAMA_BASE_URL`, or
 auto-discovered on the network when empty (DHCP-safe);
-the timeout is `LLM_TIMEOUT_SECONDS=120`. Full settings and the manual probe
+the timeout is `LLM_TIMEOUT_SECONDS=480`. Full settings and the manual probe
 are in [backend setup](backend-setup.md#ollama-inference-check).
 
 When inference is unavailable or invalid, the keyword heuristic (e.g. "amen",

@@ -34,9 +34,9 @@ export const assistantAPI = {
   },
 
   async chat(messages: ChatMessage[]) {
-    // Allow the default 120s backend LLM budget plus response/transport overhead.
+    // Allow the 480s backend LLM budget plus response/transport overhead.
     // Do not change timeouts for confirmation or other production controls.
-    return client.post<ChatResponse>('/api/assistant/chat', { messages }, { timeout: 130_000 })
+    return client.post<ChatResponse>('/api/assistant/chat', { messages }, { timeout: 510_000 })
   },
 
   async confirm(token: string) {

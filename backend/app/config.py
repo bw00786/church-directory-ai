@@ -125,7 +125,7 @@ class Settings(BaseSettings):
     ollama_reasoning: bool = False
     llm_max_tokens: int = Field(default=1024, ge=1, le=32768)
     llm_temperature: float = Field(default=0.0, ge=0, le=2)
-    llm_timeout_seconds: int = Field(default=120, ge=1, le=600)
+    llm_timeout_seconds: int = Field(default=480, ge=1, le=600)
 
     # Voyage AI (Anthropic's recommended embeddings partner -- Anthropic does
     # not offer its own embeddings API). Used for production-memory retrieval

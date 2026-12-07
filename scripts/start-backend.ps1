@@ -17,7 +17,7 @@ $env:SD_ENABLE_ASIO = "1"
 Write-Host "Starting FastAPI server on http://localhost:8000" -ForegroundColor Cyan
 Write-Host "API docs: http://localhost:8000/docs" -ForegroundColor Cyan
 Write-Host "AI inference uses Ollama (default model qwen3.8:latest) on the EasyWorship PC: OLLAMA_BASE_URL, or port 11434 on EASYWORSHIP_REMOTE_HOST." -ForegroundColor Yellow
-Write-Host "Inference check: http://localhost:8000/health/ollama (default timeout 120 seconds)" -ForegroundColor Cyan
+Write-Host "Inference check: http://localhost:8000/health/ollama (default timeout 480 seconds)" -ForegroundColor Cyan
 Write-Host ""
 
 # Bind address comes from API_HOST in .env (default 127.0.0.1). Use 0.0.0.0 only

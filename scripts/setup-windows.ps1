@@ -115,5 +115,5 @@ Write-Host "   - Backend: .\scripts\start-backend.ps1" -ForegroundColor Gray
 Write-Host "   - Frontend: .\scripts\start-frontend.ps1" -ForegroundColor Gray
 Write-Host "   - All:      .\scripts\start-all.ps1" -ForegroundColor Gray
 Write-Host "3. Start your configured Ollama server separately; verify the exact tag in its /api/tags." -ForegroundColor Gray
-Write-Host "4. Check http://localhost:8000/health/ollama (bounded inference, default budget 120 seconds)." -ForegroundColor Gray
+Write-Host "4. Check http://localhost:8000/health/ollama (bounded inference, default budget 480 seconds)." -ForegroundColor Gray
 Write-Host "   Or, from backend with its environment active: python scripts/test_ollama.py" -ForegroundColor Gray

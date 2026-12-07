@@ -289,7 +289,7 @@ OLLAMA_VISION_MODEL=qwen3.8:latest
 OLLAMA_NUM_CTX=16384
 OLLAMA_KEEP_ALIVE=10m
 OLLAMA_REASONING=false
-LLM_TIMEOUT_SECONDS=120
+LLM_TIMEOUT_SECONDS=480
 LLM_MAX_TOKENS=1024
 LLM_TEMPERATURE=0.0
 ```
@@ -312,7 +312,7 @@ performs bounded inference. Normal `GET /health` remains lightweight and does no
 invoke the model. For a manual, hardware-free check, run
 [backend/scripts/test_ollama.py](backend/scripts/test_ollama.py) from the backend
 directory with its Python environment. Allow up to `LLM_TIMEOUT_SECONDS` for cold
-loading/inference. The assistant UI allows 130 seconds for chat by default;
+loading/inference. The assistant UI allows 510 seconds for chat by default;
 deployments with longer backend budgets must align browser and proxy timeouts.
 
 Director, fast-classifier and vision clients request JSON; the assistant uses

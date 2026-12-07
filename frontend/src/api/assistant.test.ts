@@ -15,7 +15,7 @@ describe('assistant API timeouts', () => {
     client.post.mockResolvedValueOnce({ data: { reply: 'No history found.', pending_confirmation: null } })
     await assistantAPI.chat(messages)
     expect(client.post).toHaveBeenCalledExactlyOnceWith(
-      '/api/assistant/chat', { messages }, { timeout: 130_000 },
+      '/api/assistant/chat', { messages }, { timeout: 510_000 },
     )
   })
 

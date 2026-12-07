@@ -147,9 +147,9 @@ same check at `GET /health/ollama` (replacing `/health/anthropic`). Normal
 
 If the check fails, verify the server URL, inspect `/api/tags` for the exact
 tag and check available memory/model-load time before increasing timeouts.
-The default backend budget is 120 seconds; assistant chat uses 130 seconds in
-the browser to allow transport overhead. Longer budgets require corresponding
-browser/proxy configuration. Do not automatically retry a chat timeout: a tool
+The default backend budget is 480 seconds; assistant chat uses 510 seconds in
+the browser to allow transport overhead. Any reverse proxy must allow at least
+510 seconds. Do not automatically retry a chat timeout: a tool
 may already have executed. Inspect status and pending confirmations first.
 
 Ollama runs on the EasyWorship PC. With `OLLAMA_BASE_URL` empty the backend
@@ -371,7 +371,7 @@ OLLAMA_VISION_MODEL=qwen3.8:latest
 OLLAMA_NUM_CTX=16384
 OLLAMA_KEEP_ALIVE=10m
 OLLAMA_REASONING=false
-LLM_TIMEOUT_SECONDS=120
+LLM_TIMEOUT_SECONDS=480
 LLM_MAX_TOKENS=1024
 LLM_TEMPERATURE=0.0
 

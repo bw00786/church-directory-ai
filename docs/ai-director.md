@@ -47,7 +47,7 @@ capabilities. Other machines must explicitly provision matching tags or configur
 compatible alternatives; no model downloads are performed by setup/start scripts.
 
 Defaults: `OLLAMA_NUM_CTX=16384`, `OLLAMA_KEEP_ALIVE=10m`,
-`OLLAMA_REASONING=false`, `LLM_TIMEOUT_SECONDS=120`, `LLM_MAX_TOKENS=1024`,
+`OLLAMA_REASONING=false`, `LLM_TIMEOUT_SECONDS=480`, `LLM_MAX_TOKENS=1024`,
 `LLM_TEMPERATURE=0.0`. `get_director_llm()`, `get_fast_llm()` and
 `get_vision_llm()` request JSON output. The assistant uses normal `ChatOllama`
 tool calls rather than forced JSON. Inference uses a bounded invocation wrapper;
