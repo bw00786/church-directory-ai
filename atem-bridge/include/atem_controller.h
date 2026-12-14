@@ -8,6 +8,7 @@
 #pragma once
 
 #include <ctime>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -32,6 +33,10 @@ struct AtemInput {
 };
 
 #ifdef _WIN32
+// SDK enum -> stable lowercase name used in the HTTP API and event log.
+const char* StreamStateName(BMDSwitcherStreamRTMPState state);
+const char* StreamErrorName(BMDSwitcherStreamRTMPError error);
+
 class MixEffectCallback;
 class SwitcherCallback;
 class InputCallback;
@@ -86,6 +91,10 @@ public:
     // Thread-safe snapshot of the full state.
     AtemState GetState() const;
 
+    // Read-only streaming telemetry. Also asks the switcher for a fresh
+    // duration/timecode (RequestDuration) so the next call sees it advance.
+    AtemStreamDiagnostics GetStreamDiagnostics();
+
     // Last error message (for HTTP error responses).
     std::string GetLastError() const;
 
@@ -96,6 +105,7 @@ public:
     void OnMixEffectChanged();
     void OnInputChanged();
     void OnStreamingChanged();
+    void OnStreamStatus(const std::string& state, const std::string& error);
     void OnRecordingChanged();
     void OnSwitcherDisconnected();
 
@@ -128,6 +138,10 @@ private:
     bool m_transition_in_progress;
     time_t m_last_change;
     std::map<int, AtemInput> m_inputs;
+
+    // Recent RTMP status transitions (bounded; oldest dropped first).
+    std::deque<AtemStreamStatusEvent> m_stream_events;
+    time_t m_last_stream_status_change;
 
 #ifdef _WIN32
     bool m_com_initialized;

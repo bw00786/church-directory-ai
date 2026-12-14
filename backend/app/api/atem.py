@@ -1,6 +1,7 @@
 """ATEM REST API endpoints."""
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 
 from app.atem.models import MicMuteRequestModel, TransitionRequestModel
 from app.atem.service import AtemFeatureUnsupported, AtemService
@@ -181,6 +182,46 @@ async def stop_stream(atem: AtemService = Depends(get_atem_service)):
     except Exception as e:
         logger.error("Error stopping stream", error=str(e))
         raise HTTPException(status_code=500, detail=str(e))
+
+
+class StreamFaultRequest(BaseModel):
+    fault: str
+
+
+@router.get("/stream/diagnostics")
+async def stream_diagnostics():
+    """Livestream health: RTMP telemetry, firing rules, diagnosis (docs/livestream-health.md)."""
+    from app.diagnostics.monitor import stream_health_monitor
+
+    return stream_health_monitor.report()
+
+
+@router.get("/stream/incidents")
+async def stream_incidents():
+    """Recent livestream incidents (in memory since backend start), newest first."""
+    from app.diagnostics.monitor import stream_health_monitor
+
+    return {"incidents": stream_health_monitor.incident_history()}
+
+
+@router.post("/stream/preflight")
+async def stream_preflight(atem: AtemService = Depends(get_atem_service)):
+    """Pre-service stream check: stream key, service, router, DNS, ingest, ATEM ping."""
+    from app.diagnostics.preflight import run_preflight
+
+    return await run_preflight(atem)
+
+
+@router.post("/stream/simulate-fault")
+async def simulate_stream_fault(request: StreamFaultRequest, atem: AtemService = Depends(get_atem_service)):
+    """Mock ATEM only: rehearse a livestream failure (outbound_blocked, slow_upload, key_missing, none)."""
+    if not atem.mock or atem._mock_client is None:
+        raise HTTPException(status_code=409, detail="Fault simulation is only available with the mock ATEM")
+    try:
+        atem._mock_client.simulate_stream_fault(request.fault)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"ok": True, "fault": request.fault}
 
 
 @router.post("/record/start")

@@ -81,6 +81,22 @@ Response: { "ok": true }
 GET /stream/status
 Response: { "streaming": true }
 
+GET /stream/diagnostics
+Response: {
+  "supported": true, "sdk_connected": true, "is_streaming": true,
+  "state": "streaming", "error": "none",
+  "cache_used": 0.02, "encoding_bitrate_bps": 4000000,
+  "duration_frames": 18000, "timecode": "00:10:00:00",
+  "service_name": "Restream.io", "url_host": "live.restream.io",
+  "key_configured": true,
+  "video_bitrate_low_bps": 3000000, "video_bitrate_high_bps": 6000000,
+  "can_stream_rtmps": true, "last_status_change": 1797274300,
+  "timestamp": 1797274900,
+  "recent_events": [{ "timestamp": 1797274300, "state": "streaming", "error": "none" }]
+}
+# Read-only telemetry for the livestream health monitor (docs/livestream-health.md).
+# The stream key is never returned, and only the host part of the RTMP URL is.
+
 POST /stream/start
 Response: { "ok": true }
 

@@ -6,6 +6,7 @@
 
 #include "atem_controller.h"
 
+#include <cstdio>
 #include <ctime>
 
 #include "logger.h"
@@ -74,6 +75,57 @@ const char* ConnectFailureName(BMDSwitcherConnectToFailure reason) {
 }
 
 }  // namespace
+
+const char* StreamStateName(BMDSwitcherStreamRTMPState state) {
+    switch (state) {
+        case bmdSwitcherStreamRTMPStateIdle: return "idle";
+        case bmdSwitcherStreamRTMPStateConnecting: return "connecting";
+        case bmdSwitcherStreamRTMPStateStreaming: return "streaming";
+        case bmdSwitcherStreamRTMPStateStopping: return "stopping";
+        default: return "unknown";
+    }
+}
+
+const char* StreamErrorName(BMDSwitcherStreamRTMPError error) {
+    switch (error) {
+        case bmdSwitcherStreamRTMPErrorNone: return "none";
+        case bmdSwitcherStreamRTMPErrorInvalidState: return "invalid_state";
+        case bmdSwitcherStreamRTMPErrorUnknown: return "unknown";
+        default: return "unknown";
+    }
+}
+
+namespace {
+
+// Host part of an RTMP URL ("rtmp://user:pw@live.example.com:1935/app" ->
+// "live.example.com"). Only the host is reported: some services embed the
+// stream key in the path, and credentials can appear in the userinfo.
+std::string UrlHost(const std::string& url) {
+    std::string rest = url;
+    size_t scheme = rest.find("://");
+    if (scheme != std::string::npos) {
+        rest = rest.substr(scheme + 3);
+    }
+    size_t end = rest.find_first_of("/?#");
+    if (end != std::string::npos) {
+        rest = rest.substr(0, end);
+    }
+    size_t at = rest.rfind('@');
+    if (at != std::string::npos) {
+        rest = rest.substr(at + 1);
+    }
+    if (!rest.empty() && rest[0] == '[') {
+        size_t close = rest.find(']');
+        return close == std::string::npos ? rest : rest.substr(0, close + 1);
+    }
+    size_t colon = rest.find(':');
+    if (colon != std::string::npos) {
+        rest = rest.substr(0, colon);
+    }
+    return rest;
+}
+
+}  // namespace
 #endif  // _WIN32
 
 AtemController::AtemController()
@@ -83,7 +135,8 @@ AtemController::AtemController()
       m_streaming(false),
       m_recording(false),
       m_transition_in_progress(false),
-      m_last_change(0)
+      m_last_change(0),
+      m_last_stream_status_change(0)
 #ifdef _WIN32
       ,
       m_com_initialized(false),
@@ -248,6 +301,25 @@ void AtemController::OnStreamingChanged() {
 #endif
 }
 
+namespace {
+// Keep enough transitions to cover a failed start plus a few retries.
+constexpr size_t kMaxStreamEvents = 50;
+}  // namespace
+
+void AtemController::OnStreamStatus(const std::string& state, const std::string& error) {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    AtemStreamStatusEvent event;
+    event.timestamp = std::time(nullptr);
+    event.state = state;
+    event.error = error;
+    m_stream_events.push_back(event);
+    while (m_stream_events.size() > kMaxStreamEvents) {
+        m_stream_events.pop_front();
+    }
+    m_last_stream_status_change = event.timestamp;
+    LOG_INFO("ATEM stream status: " + state + " (error: " + error + ")");
+}
+
 void AtemController::OnRecordingChanged() {
 #ifdef _WIN32
     {
@@ -289,6 +361,16 @@ bool AtemController::StartStreaming() { return false; }
 bool AtemController::StopStreaming() { return false; }
 bool AtemController::StartRecording() { return false; }
 bool AtemController::StopRecording() { return false; }
+
+AtemStreamDiagnostics AtemController::GetStreamDiagnostics() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    AtemStreamDiagnostics diag;
+    diag.sdk_connected = m_connected;
+    diag.timestamp = std::time(nullptr);
+    diag.last_status_change = m_last_stream_status_change;
+    diag.recent_events.assign(m_stream_events.begin(), m_stream_events.end());
+    return diag;
+}
 
 #else
 // ---------------------------------------------------------------------------
@@ -739,6 +821,88 @@ bool AtemController::StopRecording() {
     }
     RefreshStreamingRecording();
     return true;
+}
+
+AtemStreamDiagnostics AtemController::GetStreamDiagnostics() {
+    std::lock_guard<std::recursive_mutex> lock(m_mutex);
+    AtemStreamDiagnostics diag;
+    diag.sdk_connected = m_connected;
+    diag.timestamp = std::time(nullptr);
+    diag.last_status_change = m_last_stream_status_change;
+    diag.recent_events.assign(m_stream_events.begin(), m_stream_events.end());
+    if (m_stream == nullptr) {
+        return diag;
+    }
+    diag.supported = true;
+
+    BOOL streaming = FALSE;
+    if (SUCCEEDED(m_stream->IsStreaming(&streaming))) {
+        diag.is_streaming = (streaming == TRUE);
+    }
+    BMDSwitcherStreamRTMPState state = bmdSwitcherStreamRTMPStateIdle;
+    BMDSwitcherStreamRTMPError error = bmdSwitcherStreamRTMPErrorNone;
+    if (SUCCEEDED(m_stream->GetStatus(&state, &error))) {
+        diag.state = StreamStateName(state);
+        diag.error = StreamErrorName(error);
+    }
+
+    double cache_used = 0.0;
+    if (SUCCEEDED(m_stream->GetCacheUsed(&cache_used))) {
+        diag.cache_used = cache_used;
+    }
+    unsigned int bitrate = 0;
+    if (SUCCEEDED(m_stream->GetEncodingBitrate(&bitrate))) {
+        diag.encoding_bitrate = bitrate;
+    }
+
+    // Duration and timecode are cached values: read what the switcher last
+    // sent, then ask for a fresh one so the next poll sees it advance.
+    unsigned long long duration = 0;
+    if (SUCCEEDED(m_stream->GetDuration(&duration))) {
+        diag.duration_frames = duration;
+    }
+    unsigned char hours = 0, minutes = 0, seconds = 0, frames = 0;
+    BOOL drop_frame = FALSE;
+    if (SUCCEEDED(m_stream->GetTimecode(&hours, &minutes, &seconds, &frames, &drop_frame))) {
+        char buffer[16];
+        std::snprintf(buffer, sizeof(buffer), "%02u:%02u:%02u%c%02u",
+                      static_cast<unsigned>(hours), static_cast<unsigned>(minutes),
+                      static_cast<unsigned>(seconds), drop_frame == TRUE ? ';' : ':',
+                      static_cast<unsigned>(frames));
+        diag.timecode = buffer;
+    }
+    if (state != bmdSwitcherStreamRTMPStateIdle) {
+        m_stream->RequestDuration();
+    }
+
+    BSTR service_name = nullptr;
+    if (SUCCEEDED(m_stream->GetServiceName(&service_name)) && service_name != nullptr) {
+        diag.service_name = BstrToNarrow(service_name);
+        SysFreeString(service_name);
+    }
+    BSTR url = nullptr;
+    if (SUCCEEDED(m_stream->GetUrl(&url)) && url != nullptr) {
+        diag.url_host = UrlHost(BstrToNarrow(url));
+        SysFreeString(url);
+    }
+    BSTR key = nullptr;
+    if (SUCCEEDED(m_stream->GetKey(&key)) && key != nullptr) {
+        diag.key_configured = SysStringLen(key) > 0;
+        // Scrub the secret before freeing it.
+        SecureZeroMemory(key, SysStringByteLen(key));
+        SysFreeString(key);
+    }
+
+    unsigned int low = 0, high = 0;
+    if (SUCCEEDED(m_stream->GetVideoBitrates(&low, &high))) {
+        diag.video_bitrate_low = low;
+        diag.video_bitrate_high = high;
+    }
+    BOOL rtmps = FALSE;
+    if (SUCCEEDED(m_stream->CanStreamRTMPS(&rtmps))) {
+        diag.can_stream_rtmps = (rtmps == TRUE);
+    }
+    return diag;
 }
 
 #endif  // _WIN32

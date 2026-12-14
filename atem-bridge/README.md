@@ -87,6 +87,7 @@ By default the bridge starts the HTTP server and waits for the backend to call
 | POST   | `/cut`           | Cut transition                       |
 | POST   | `/auto`          | Auto transition                      |
 | GET    | `/stream/status` | Streaming state                      |
+| GET    | `/stream/diagnostics` | Read-only RTMP telemetry: state/error, cache (0-1), bitrate (bps), duration (frames), timecode, service, ingest host, `key_configured` (never the key), recent status transitions. See `docs/livestream-health.md` |
 | POST   | `/stream/start`  | Start streaming                      |
 | POST   | `/stream/stop`   | Stop streaming                       |
 | GET    | `/record/status` | Recording state                      |
