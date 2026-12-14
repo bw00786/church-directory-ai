@@ -94,6 +94,15 @@ describe('AIDirectorPanel', () => {
     expect(screen.queryByRole('list', { name: 'Pending AI proposals' })).not.toBeInTheDocument()
   })
 
+  it('renders when the status response omits pending_actions', () => {
+    vi.mocked(useAIDirector).mockReturnValue(
+      hookValue({ status: { ...status, pending_actions: undefined } }),
+    )
+    render(<AIDirectorPanel />)
+    expect(screen.getByText('AI Decision')).toBeInTheDocument()
+    expect(screen.queryByRole('list', { name: 'Pending AI proposals' })).not.toBeInTheDocument()
+  })
+
   it('renders a row without hold or TTL when the queue omits them', () => {
     const bare: PendingAction = { id: 'x', type: 'EASYWORSHIP_NEXT_SLIDE', parameters: {}, confidence: 0.8, reason: 'verse ended' }
     render(<PendingActionRow action={bare} fetchedAt={null} now={Date.now()} onApprove={approve} onReject={reject} />)

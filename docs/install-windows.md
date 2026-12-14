@@ -36,8 +36,10 @@ cd church-directory-ai
 The setup script creates the Python environment, installs frontend
 dependencies and writes `.env` from `.env.example` **with generated secrets**
 (`API_KEY`, `API_ADMIN_KEY`, `SECRET_KEY`, `POSTGRES_PASSWORD`,
-`EASYWORSHIP_AGENT_TOKEN`). The backend refuses to start against real hardware
-while any of these is empty or a known factory default.
+`EASYWORSHIP_AGENT_TOKEN`). It also registers a current-user scheduled task to
+purge stale logs every Sunday at 3:00 AM, retaining seven days of AI Director
+cycle history, and performs an initial cleanup. The backend refuses to start
+against real hardware while any of these is empty or a known factory default.
 
 ## 4. Configure
 

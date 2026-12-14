@@ -1,5 +1,6 @@
 """PTZ camera driver abstraction."""
 
+import asyncio
 from abc import ABC, abstractmethod
 from typing import Optional
 
@@ -247,6 +248,11 @@ class PTZOpticsDriver(PTZDriver):
 
         self._visca = ViscaOverIPClient(host, self._visca_port, use_udp=self._use_udp)
         visca_ok = await self._visca.connect()
+        if visca_ok:
+            position = await self._visca.get_pan_tilt()
+            if position is None and self._visca.connected:
+                position = await self._visca.get_pan_tilt()
+            visca_ok = position is not None
         if not visca_ok:
             # Keep trying in the background (bounded backoff); CGI carries the load meanwhile.
             self._visca.schedule_reconnect()
@@ -283,7 +289,60 @@ class PTZOpticsDriver(PTZDriver):
         return True
 
     async def is_connected(self) -> bool:
-        return self._connected
+        return bool((await self.probe_connection())["connected"])
+
+    async def probe_connection(self) -> dict:
+        """Check the camera using a read-only VISCA inquiry or HTTP request."""
+        import httpx
+
+        if self._visca is not None:
+            position = await self._visca.get_pan_tilt()
+            if position is not None:
+                self._connected = True
+                return {
+                    "connected": True,
+                    "reachable": True,
+                    "method": "visca",
+                    "detail": "VISCA position inquiry succeeded",
+                    "position": position,
+                }
+
+        if self._client is None or self._host is None:
+            self._connected = False
+            return {
+                "connected": False,
+                "reachable": False,
+                "method": None,
+                "detail": "camera transport is not initialized",
+            }
+
+        try:
+            response = await asyncio.wait_for(
+                self._client.get(f"http://{self._host}:{self._http_port}/"),
+                timeout=1.5,
+            )
+        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+            self._connected = False
+            return {
+                "connected": False,
+                "reachable": False,
+                "method": None,
+                "detail": f"camera probe failed ({type(exc).__name__})",
+            }
+
+        status_code = response.status_code
+        self._connected = 200 <= status_code < 300
+        if self._connected:
+            detail = f"HTTP camera endpoint responded ({status_code})"
+        else:
+            detail = f"HTTP endpoint reachable but not verified ({status_code})"
+        return {
+            "connected": self._connected,
+            "reachable": True,
+            "method": "http",
+            "detail": detail,
+            "http_status": status_code,
+        }
 
     # -- HTTP-CGI helper ------------------------------------------------------
     async def _cgi(self, *parts) -> bool:
@@ -430,16 +489,23 @@ class PTZOpticsDriver(PTZDriver):
 
     # -- status ---------------------------------------------------------------
     async def get_status(self) -> dict:
-        status: dict = {"connected": self._connected, "pan": 0.0, "tilt": 0.0, "zoom": 0.0}
-        if self._visca_ready():
-            pan_tilt = await self._visca.get_pan_tilt()
-            if pan_tilt is not None:
-                status["pan"] = ViscaOverIPClient.units_to_pan_deg(pan_tilt[0])
-                status["tilt"] = ViscaOverIPClient.units_to_tilt_deg(pan_tilt[1])
+        probe = await self.probe_connection()
+        status: dict = {
+            "connected": probe["connected"],
+            "pan": 0.0,
+            "tilt": 0.0,
+            "zoom": 0.0,
+            "reachability": {key: value for key, value in probe.items() if key != "position"},
+        }
+        position = probe.get("position")
+        if position is not None:
+            status["pan"] = ViscaOverIPClient.units_to_pan_deg(position[0])
+            status["tilt"] = ViscaOverIPClient.units_to_tilt_deg(position[1])
+        if probe.get("method") == "visca" and self._visca_ready():
             zoom_pos = await self._visca.get_zoom()
             if zoom_pos is not None:
                 status["zoom"] = ViscaOverIPClient.pos_to_zoom_pct(zoom_pos)
-        status["control_path"] = "visca" if self._visca_ready() else ("cgi" if self._client else "none")
+        status["control_path"] = probe.get("method") or "none"
         status["health"] = self.health()
         return status
 

@@ -14,18 +14,17 @@ works without a database and records the full inputs/outputs, not just summaries
 from __future__ import annotations
 
 import json
-import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from app.log_retention import process_file_lock, prune_jsonl
 from app.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 _LOG_PATH = Path("data") / "ai_director_cycles.jsonl"
-_write_lock = threading.Lock()
 
 
 def new_cycle_id() -> str:
@@ -36,12 +35,20 @@ def _timestamp() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def prune_old_cycles(
+    retention_days: int = 7, now: Optional[datetime] = None
+) -> int:
+    """Remove timestamped cycle records older than the retention window."""
+    return prune_jsonl(_LOG_PATH, retention_days=retention_days, now=now)
+
+
 def _append(record: Dict[str, Any]) -> None:
     record = {"ts": _timestamp(), **record}
     try:
         _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with _write_lock, _LOG_PATH.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, default=str) + "\n")
+        with process_file_lock(_LOG_PATH):
+            with _LOG_PATH.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, default=str) + "\n")
     except Exception:
         # Audit logging must never break a live decision cycle.
         logger.warning("AI Director cycle log write failed", exc_info=True)

@@ -9,6 +9,8 @@
 **/data/voice-outbox/
 **/data/piper-voices/
 **/data/ai_director_cycles.jsonl
+**/data/ai_director_cycles.jsonl.lock
+**/data/ai_director_cycles.jsonl.tmp
 **/data/slide-texts-learned.json
 **/data/operator-slide-advances.json
 **/data/adaptive-confidence.json

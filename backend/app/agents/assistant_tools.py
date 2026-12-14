@@ -281,6 +281,46 @@ def get_mixer_status() -> str:
     )
 
 
+@tool
+def get_mixer_channel_activity(channel: int) -> str:
+    """Check the live Yamaha MGX16 signal meter for channel 1-16. Reports level/activity only; it cannot hear, monitor, or transcribe audio content. A disconnected or stale meter is reported as unavailable, not silence."""
+    if not 1 <= channel <= 16:
+        return _err("channel must be between 1 and 16")
+
+    status = mixer_service.status()
+    sample = status["channels"].get(channel)
+    if sample is None or not sample["fresh"]:
+        detail = (
+            "mixer meter feed is disconnected"
+            if not status["connected"]
+            else "no fresh meter sample is available for this channel"
+        )
+        return _ok(
+            {
+                "channel": channel,
+                "available": False,
+                "connected": status["connected"],
+                "active": None,
+                "rms_db": None,
+                "age_seconds": None if sample is None else sample["age"],
+                "detail": detail,
+            }
+        )
+
+    level = float(sample["rms_db"])
+    return _ok(
+        {
+            "channel": channel,
+            "available": True,
+            "connected": status["connected"],
+            "active": level > settings.speech_active_db,
+            "rms_db": round(level, 1),
+            "age_seconds": sample["age"],
+            "detail": "live signal-meter activity only; audio content is not monitored or transcribed",
+        }
+    )
+
+
 def _role_channel(role_or_channel: str) -> Optional[int]:
     """Resolve "pastor"/"vocalist"/... or a channel number string to a channel."""
     key = role_or_channel.strip().lower()
@@ -296,8 +336,8 @@ def _role_channel(role_or_channel: str) -> Optional[int]:
 
 
 @tool
-async def atem_switch_camera(input_id: int) -> str:
-    """Switch the ATEM program (live) output to the given input id."""
+async def atem_set_program_input(input_id: int) -> str:
+    """Immediately put an ATEM input ID live on program. This selects a switcher input; it does not move a PTZ camera or select a camera preset."""
     atem = get_atem_service_instance()
     try:
         state = await atem.set_program(input_id)
@@ -533,7 +573,7 @@ async def mixer_compressor(channel: str, threshold_db: float = -18.0, ratio: flo
 
 @tool
 async def mixer_trim(channel: str, delta_db: float) -> str:
-    """Digital trim on one channel of the MGX16 software-DSP (clamped -12/+6 dB). This is NOT the desk fader -- it adjusts the level on the USB return path. Use small moves (-2 dB) for a hot channel."""
+    """Digital trim on one channel of the MGX16 software-DSP (clamped -12/+6 dB); negative delta_db lowers level and positive raises it. Use this for a requested gain change only when the DSP takeover is already engaged. This is NOT the physical desk fader or preamp; it adjusts the level on the USB return path."""
     ch = _role_channel(channel)
     if ch is None:
         return _err(f"unknown channel/role '{channel}'")
@@ -713,10 +753,11 @@ QUERY_TOOLS = [
     get_easyworship_status,
     list_easyworship_items,
     get_mixer_status,
+    get_mixer_channel_activity,
 ]
 
 CONTROL_TOOLS = [
-    atem_switch_camera,
+    atem_set_program_input,
     atem_set_preview,
     atem_show_source,
     atem_cut,

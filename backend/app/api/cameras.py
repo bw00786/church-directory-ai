@@ -39,7 +39,8 @@ async def get_camera_service() -> CameraService:
 
 @router.get("/")
 async def list_cameras(camera_service: CameraService = Depends(get_camera_service)):
-    """List all registered cameras."""
+    """List registered cameras with freshly probed connectivity."""
+    await camera_service.probe_cameras()
     return {"cameras": camera_service.list_cameras()}
 
 

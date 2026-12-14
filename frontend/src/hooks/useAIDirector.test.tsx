@@ -24,7 +24,7 @@ describe('useAIDirector', () => {
   it('loads status and records the poll time for TTL countdowns', async () => {
     const { result } = renderHook(() => useAIDirector(60_000))
     await waitFor(() => expect(result.current.loading).toBe(false))
-    expect(result.current.status?.pending_actions[0].id).toBe('p-1')
+    expect(result.current.status?.pending_actions?.[0].id).toBe('p-1')
     expect(result.current.fetchedAt).not.toBeNull()
     expect(apiFetch).toHaveBeenCalledWith('/director/ai/status')
   })

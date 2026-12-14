@@ -19,7 +19,7 @@ This is a production-grade system designed for churches to automate and assist i
 - **Learns the operator** — Every slide the operator advances by hand and every cut or preset they take on the panel is recorded with context (what was heard, who was speaking, hold time) and reused: learned advance cues and dwell guards for the slide follower, preferred shots and pacing per part of the service, and house-style rules in the AI prompt (`GET /api/learning/*`)
 - **Off-air PTZ staging** — Cues move the camera on preview and take it only after it settles; the congregation never sees a pan. One role→preset table serves the cue sheet, the AI and the assistant
 - **Per-church rig profile** — `rig.yaml` describes cameras and ATEM inputs, mixer channels per role, role shots, cue overrides and order-of-service heading synonyms, so another church runs the director without editing Python ([docs/rig-profile.md](docs/rig-profile.md))
-- **AI Assistant** — Chat with the Ollama-backed assistant to query production history and control every subsystem by name ("frame the pastor", "go to the Sermon slides", "put a 120 Hz high-pass on the vocalist"); high-risk actions (stream, record, mic mute, preset overwrite, mixer DSP engage) require operator confirmation
+- **AI Assistant** — Chat with the Ollama-backed assistant to query production history, check live mixer meter activity, and control supported ATEM, camera, slide, and director functions by name; high-risk actions (stream, record, mic mute, preset overwrite, mixer DSP engage) require operator confirmation
 - **Production Control Panel** — React/Vite web interface with real-time WebSocket updates: cue sheet with order-of-service upload, one joystick per camera, AI Director panel with approve/reject, countdowns, held reasons and Pause/Resume, ATEM Undo, a component health checklist, a first-run setup wizard, rehearsal mode (replay a recording with no hardware access) and a post-service review page
 - **Secure by default** — API-key authentication (operator/admin) on every control route and WebSocket, loopback bind, per-install generated secrets, placeholder secrets refuse startup, shared-secret EasyWorship agent
 - **Reliable perception** — Anti-aliased per-channel audio with hardware timestamps and bleed suppression, per-channel Silero VAD, Whisper confidence, tri-state slide OCR that never halts on an outage, stale-meter protection, fresh frame grabbing, VISCA reconnect with CGI fallback, ATEM program/preview change events
@@ -218,17 +218,22 @@ mode (queued for approval in `assisted`). See the
 
 A chat assistant ([backend/app/agents/assistant.py](backend/app/agents/assistant.py),
 `POST /api/assistant/chat`) answers questions about past services and the
-roster, reports live status, and controls every subsystem through typed tools
+roster, reports live status, and controls supported functions through typed tools
 ([backend/app/agents/assistant_tools.py](backend/app/agents/assistant_tools.py)):
 
 | Subsystem | Tools |
 | --- | --- |
-| ATEM | `atem_show_source("camera"\|"slides", cut\|auto)`, `atem_switch_camera`, `atem_set_preview`, `atem_cut`, `atem_auto`, `get_atem_status` |
+| ATEM | `atem_show_source("camera"\|"slides", cut\|auto)`, `atem_set_program_input(input_id)`, `atem_set_preview`, `atem_cut`, `atem_auto`, `get_atem_status` |
 | PTZOptics | `camera_move_to_role` (pastor/liturgist/vocalist/congregation/choir/wide), `camera_move_to_preset`, `camera_move_absolute`, `camera_nudge` (timed, auto-stop), `camera_stop`, `get_camera_state`, `list_camera_roles` |
 | EasyWorship | `easyworship_select_item(label)`, `easyworship_goto_slide(n)`, `easyworship_slide_action`, `get_easyworship_status`, `list_easyworship_items` |
-| Yamaha MGX16 (software-DSP) | `mixer_set_hpf`, `mixer_eq`, `mixer_compressor`, `mixer_trim`, `mixer_kill_feedback`, `mixer_set_feedback_guard`, `mixer_set_mix_keeper`, `mixer_analyze_and_advise`, `mixer_command`, `mixer_reset_dsp`, `get_mixer_status` |
+| Yamaha MGX16 | `get_mixer_channel_activity(channel)` reports fresh signal-meter activity only, not audio content; `get_mixer_status`; software-DSP controls: `mixer_set_hpf`, `mixer_eq`, `mixer_compressor`, `mixer_trim`, `mixer_kill_feedback`, `mixer_set_feedback_guard`, `mixer_set_mix_keeper`, `mixer_analyze_and_advise`, `mixer_command`, `mixer_reset_dsp` |
 | Service director | `director_start/stop/next_cue/goto_cue`, `get_director_status` |
 | Memory / roster | `search_past_services`, `list_past_services`, `get_service_summary`, `who_preached`, `who_had_role`, `list_roster` |
+
+ATEM input IDs select switcher sources; they are distinct from PTZ camera and
+preset IDs. The MGX16 tools cannot change the desk's physical gain, preamps, or
+faders. `mixer_trim` changes software-DSP trim in the USB return path and
+requires the DSP takeover to be engaged.
 
 High-risk actions — start/stop streaming or recording, ATEM mic mute,
 overwriting a PTZ preset, engaging the mixer DSP takeover — only register a

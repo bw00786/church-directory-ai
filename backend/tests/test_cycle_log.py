@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -41,6 +42,29 @@ def test_read_cycles_missing_and_corrupt_files(tmp_path):
     path = cycle_log._LOG_PATH
     path.write_text('{"cycle_id": "ok", "kind": "model"}\nnot-json\n', encoding="utf-8")
     assert len(cycle_log.read_cycles()) == 1
+
+
+def test_prune_old_cycles_keeps_recent_and_unparseable_records():
+    path = cycle_log._LOG_PATH
+    path.write_text(
+        '{"ts":"2026-01-01T00:00:00+00:00","cycle_id":"old"}\n'
+        '{"ts":"2026-01-05T00:00:00+00:00","cycle_id":"recent"}\n'
+        '{"cycle_id":"untimestamped"}\n'
+        "not-json\n",
+        encoding="utf-8",
+    )
+
+    removed = cycle_log.prune_old_cycles(
+        retention_days=7,
+        now=datetime(2026, 1, 10, tzinfo=timezone.utc),
+    )
+
+    assert removed == 1
+    assert path.read_text(encoding="utf-8").splitlines() == [
+        '{"ts":"2026-01-05T00:00:00+00:00","cycle_id":"recent"}',
+        '{"cycle_id":"untimestamped"}',
+        "not-json",
+    ]
 
 
 async def test_llm_cycle_is_logged_with_input_and_response(monkeypatch):

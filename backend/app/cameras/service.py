@@ -1,5 +1,6 @@
 """Camera service implementation."""
 
+import asyncio
 import time
 from typing import Awaitable, List, Optional, Tuple
 
@@ -139,12 +140,17 @@ class CameraService:
     helper methods to register cameras and invoke PTZ actions.
     """
 
+    _CONNECTION_STATUS_MAX_AGE_SECONDS = 15.0
+    _PROBE_CACHE_SECONDS = 2.0
+
     def __init__(self):
         """Initialize camera service."""
         # camera_id -> metadata dict (host, port, username, password, name, visca_port)
         self._cameras: dict[int, dict] = {}
         # camera_id -> driver instance
         self._drivers: dict[int, PTZOpticsDriver] = {}
+        self._connection_status: dict[int, dict] = {}
+        self._probe_lock = asyncio.Lock()
         # camera_id -> last preset_id commanded via move_to_preset
         self._current_preset: dict[int, int] = {}
         # Monotonic time of the last preset recall the *application* issued
@@ -210,18 +216,87 @@ class CameraService:
         logger.info("Camera registered", camera_id=camera_id, host=host, visca_port=visca_port)
 
     def list_cameras(self) -> List[dict]:
-        """List registered cameras with connection status."""
+        """List cameras with the most recent, time-bounded live probe result."""
         cameras = []
+        now = time.monotonic()
         for camera_id, meta in self._cameras.items():
+            probe = self._connection_status.get(camera_id)
+            fresh = probe is not None and now - probe["checked_at"] <= self._CONNECTION_STATUS_MAX_AGE_SECONDS
             cameras.append(
                 {
                     "camera_id": camera_id,
                     "name": meta.get("name", f"Camera {camera_id}"),
                     "host": meta.get("host"),
-                    "connected": camera_id in self._drivers,
+                    "connected": bool(fresh and probe["connected"]),
+                    "reachable": bool(fresh and probe["reachable"]),
+                    "connection_detail": (
+                        probe["detail"] if fresh
+                        else "not checked" if probe is None
+                        else "last camera check is stale"
+                    ),
                 }
             )
         return cameras
+
+    def _record_connection_status(self, camera_id: int, probe: dict) -> None:
+        self._connection_status[camera_id] = {
+            **probe,
+            "checked_at": time.monotonic(),
+        }
+
+    async def probe_cameras(self) -> List[dict]:
+        """Refresh connection status using live, read-only camera probes."""
+        async def probe_one(camera_id: int, meta: dict) -> dict:
+            driver = self._drivers.get(camera_id)
+            if driver is None:
+                probe = {
+                    "connected": False,
+                    "reachable": False,
+                    "detail": "no active camera driver",
+                    "method": None,
+                }
+            else:
+                try:
+                    probe = await driver.probe_connection()
+                except Exception as exc:
+                    logger.warning(
+                        "Camera connectivity probe failed",
+                        camera_id=camera_id,
+                        error=type(exc).__name__,
+                    )
+                    probe = {
+                        "connected": False,
+                        "reachable": False,
+                        "detail": f"camera probe failed ({type(exc).__name__})",
+                        "method": None,
+                    }
+            self._record_connection_status(camera_id, probe)
+            return probe
+
+        async with self._probe_lock:
+            cameras = list(self._cameras.items())
+            now = time.monotonic()
+            due = [
+                (camera_id, meta)
+                for camera_id, meta in cameras
+                if camera_id not in self._connection_status
+                or now - self._connection_status[camera_id]["checked_at"] > self._PROBE_CACHE_SECONDS
+            ]
+            await asyncio.gather(*(probe_one(camera_id, meta) for camera_id, meta in due))
+
+            results = []
+            for camera_id, meta in cameras:
+                probe = self._connection_status[camera_id]
+                results.append({
+                    "camera_id": camera_id,
+                    "name": meta.get("name", f"Camera {camera_id}"),
+                    "host": meta.get("host"),
+                    "connected": bool(probe.get("connected")),
+                    "reachable": bool(probe.get("reachable")),
+                    "connection_detail": probe.get("detail", "camera status unavailable"),
+                    "connection_method": probe.get("method"),
+                })
+            return results
 
     async def connect_camera(self, camera_id: int) -> bool:
         """Create driver and connect to the camera."""
@@ -235,6 +310,8 @@ class CameraService:
             visca_port=meta.get("visca_port", 1240),
             use_udp=meta.get("visca_udp", False),
         )
+        self._drivers[camera_id] = driver
+        self._connection_status.pop(camera_id, None)
         try:
             ok = await driver.connect(
                 meta["host"],
@@ -243,12 +320,23 @@ class CameraService:
                 meta.get("password"),
             )
         except Exception:
+            self._record_connection_status(camera_id, {
+                "connected": False,
+                "reachable": False,
+                "method": None,
+                "detail": "initial camera connection failed",
+            })
             self._connection_failed(camera_id)
             raise
         if ok:
-            self._drivers[camera_id] = driver
             logger.info("Camera connected", camera_id=camera_id)
         else:
+            self._record_connection_status(camera_id, {
+                "connected": False,
+                "reachable": False,
+                "method": None,
+                "detail": "initial camera connection failed",
+            })
             logger.warning("Failed to connect camera", camera_id=camera_id)
             self._connection_failed(camera_id)
         return ok
@@ -268,6 +356,8 @@ class CameraService:
         driver = self._drivers.get(camera_id)
         if driver:
             status = await driver.get_status()
+            reachability = status.get("reachability", {})
+            self._record_connection_status(camera_id, reachability)
             return {"camera_id": camera_id, "name": name, **status}
 
         # Not connected / no driver

@@ -296,6 +296,26 @@ async def test_atem_show_source_unknown():
     assert result["ok"] is False
 
 
+@pytest.mark.asyncio
+async def test_atem_set_program_input_switches_input_not_ptz_preset(monkeypatch):
+    class State:
+        program_input = 2
+
+    class FakeAtem:
+        def __init__(self):
+            self.inputs = []
+
+        async def set_program(self, input_id):
+            self.inputs.append(input_id)
+            return State()
+
+    atem = FakeAtem()
+    monkeypatch.setattr(assistant_tools, "get_atem_service_instance", lambda: atem)
+    result = _parse(await assistant_tools.atem_set_program_input.ainvoke({"input_id": 2}))
+    assert result == {"ok": True, "program_input": 2}
+    assert atem.inputs == [2]
+
+
 # -- EasyWorship tools --------------------------------------------------------
 
 
@@ -335,8 +355,41 @@ def test_list_easyworship_items_matches_plan(monkeypatch):
 # -- Mixer (software-DSP layer via mgx-ai-mixer) -------------------------------
 
 
+def test_get_mixer_channel_activity_reports_fresh_signal_level(monkeypatch):
+    monkeypatch.setattr(assistant_tools.mixer_service, "_levels", {8: -30.0})
+    monkeypatch.setattr(assistant_tools.mixer_service, "_connected", True)
+    monkeypatch.setattr(assistant_tools.mixer_service, "mock", False)
+    monkeypatch.setattr(assistant_tools, "settings", SimpleNamespace(speech_active_db=-40.0))
+
+    result = _parse(assistant_tools.get_mixer_channel_activity.invoke({"channel": 8}))
+    assert result["available"] is True
+    assert result["channel"] == 8
+    assert result["active"] is True
+    assert result["rms_db"] == -30.0
+    assert "cannot" in result["detail"] or "not monitored" in result["detail"]
+
+
+def test_get_mixer_channel_activity_does_not_call_disconnected_feed_silent(monkeypatch):
+    monkeypatch.setattr(assistant_tools.mixer_service, "_levels", {8: -30.0})
+    monkeypatch.setattr(assistant_tools.mixer_service, "_connected", False)
+    monkeypatch.setattr(assistant_tools.mixer_service, "mock", False)
+
+    result = _parse(assistant_tools.get_mixer_channel_activity.invoke({"channel": 8}))
+    assert result["available"] is False
+    assert result["active"] is None
+    assert result["rms_db"] is None
+    assert "disconnected" in result["detail"]
+
+
+def test_get_mixer_channel_activity_rejects_invalid_channel():
+    result = _parse(assistant_tools.get_mixer_channel_activity.invoke({"channel": 17}))
+    assert result["ok"] is False
+
+
 def test_get_mixer_status_reports_roles_analysis_and_dsp(monkeypatch):
     monkeypatch.setattr(assistant_tools.mixer_service, "_levels", {1: -20.0, 2: -80.0, 4: -30.0, 8: -85.0})
+    monkeypatch.setattr(assistant_tools.mixer_service, "_connected", True)
+    monkeypatch.setattr(assistant_tools.mixer_service, "mock", False)
     result = _parse(assistant_tools.get_mixer_status.invoke({}))
     assert "console-only" in result["control"]
     assert result["channels"]["pastor"]["channel"] == 1
@@ -439,6 +492,7 @@ def test_all_new_tools_registered():
         "camera_stop",
         "get_camera_state",
         "list_camera_roles",
+        "atem_set_program_input",
         "atem_set_preview",
         "atem_show_source",
         "easyworship_select_item",
@@ -446,6 +500,7 @@ def test_all_new_tools_registered():
         "get_easyworship_status",
         "list_easyworship_items",
         "get_mixer_status",
+        "get_mixer_channel_activity",
         "mixer_command",
         "mixer_set_hpf",
         "mixer_eq",

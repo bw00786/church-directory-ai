@@ -38,7 +38,7 @@ export function AssistantChat() {
       <CardHeader
         avatar={<SmartToyIcon color="secondary" />}
         title="Assistant"
-        subheader="Ollama · production tools require policy checks"
+        subheader="Ollama · production controls; high-risk actions need confirmation"
         titleTypographyProps={{ variant: 'subtitle2' }}
       />
       <CardContent>
@@ -46,8 +46,8 @@ export function AssistantChat() {
           <Box sx={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 1 }}>
             {messages.length === 0 && (
               <Typography variant="caption" color="text.secondary">
-                Ask about past services ("who preached last Sunday?"), or control cameras, slides, and the
-                cue sheet.
+                Ask about past services, check live mixer signal levels, or control ATEM inputs, cameras,
+                slides, and the cue sheet.
               </Typography>
             )}
             {messages.map((m, i) => (

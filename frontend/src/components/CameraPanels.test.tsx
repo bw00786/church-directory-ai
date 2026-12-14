@@ -57,6 +57,29 @@ describe('CameraPanels', () => {
     expect(screen.getByTestId('joystick-1')).toBeInTheDocument()
     expect(screen.queryByTestId('joystick-2')).not.toBeInTheDocument()
   })
+
+  it('distinguishes a reachable camera from a verified connection', async () => {
+    listCameras.mockResolvedValue({
+      data: {
+        cameras: [{
+          camera_id: 1,
+          name: 'Front PTZ',
+          host: '192.168.30.31',
+          connected: false,
+          reachable: true,
+          connection_detail: 'HTTP endpoint reachable but not verified (401)',
+        }],
+      },
+    } as never)
+
+    render(<CameraPanels />)
+
+    const status = await screen.findByText('reachable, not verified')
+    expect(status.closest('[title]')).toHaveAttribute(
+      'title',
+      'HTTP endpoint reachable but not verified (401)',
+    )
+  })
 })
 
 describe('RigSummary', () => {

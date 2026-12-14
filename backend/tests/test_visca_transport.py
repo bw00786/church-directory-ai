@@ -4,10 +4,13 @@ and no duplicate CGI preset recall once VISCA has ACKed."""
 
 import asyncio
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
+from app.cameras import ptz as ptz_module
 from app.cameras import visca as visca_module
 from app.cameras.ptz import PTZOpticsDriver
 from app.cameras.visca import ViscaOverIPClient
@@ -237,6 +240,73 @@ async def test_visca_ready_kicks_reconnect_when_initial_connect_failed():
     await until(lambda: client.connected)
     assert driver._visca_ready() is True
     await client.close()
+
+
+async def test_live_probe_reports_successful_visca_inquiry():
+    driver = PTZOpticsDriver()
+    driver._connected = False
+    driver._visca = SimpleNamespace(get_pan_tilt=AsyncMock(return_value=(12, -3)))
+    driver._client = SimpleNamespace(get=AsyncMock())
+    driver._host = "camera.test"
+
+    result = await driver.probe_connection()
+
+    assert result["connected"] is True
+    assert result["reachable"] is True
+    assert result["method"] == "visca"
+    driver._client.get.assert_not_awaited()
+
+
+async def test_connect_requires_visca_inquiry_reply_not_just_udp_socket(monkeypatch):
+    camera = FakeCamera()
+    camera.mode = "silent"
+    client = make_client(camera, outcomes=[True])
+    http_client = SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(status_code=503)),
+        aclose=AsyncMock(),
+    )
+    monkeypatch.setattr(ptz_module, "ViscaOverIPClient", lambda *args, **kwargs: client)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: http_client)
+
+    driver = PTZOpticsDriver()
+    connected = await driver.connect("camera.test", use_udp=True)
+
+    assert connected is False
+    assert driver._connected is False
+    assert client.connected is False
+    assert "consecutive VISCA timeouts" in client.last_error
+    await client.close()
+
+
+async def test_live_probe_clears_stale_connection_when_both_transports_fail():
+    driver = PTZOpticsDriver()
+    driver._connected = True
+    driver._visca = SimpleNamespace(get_pan_tilt=AsyncMock(return_value=None))
+    driver._client = SimpleNamespace(get=AsyncMock(side_effect=asyncio.TimeoutError))
+    driver._host = "camera.test"
+    driver._http_port = 80
+
+    result = await driver.probe_connection()
+
+    assert result["connected"] is False
+    assert result["reachable"] is False
+    assert driver._connected is False
+
+
+async def test_http_response_without_camera_auth_is_reachable_but_unverified():
+    driver = PTZOpticsDriver()
+    driver._connected = True
+    driver._visca = None
+    driver._client = SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(status_code=401))
+    )
+    driver._host = "camera.test"
+
+    result = await driver.probe_connection()
+
+    assert result["connected"] is False
+    assert result["reachable"] is True
+    assert result["http_status"] == 401
 
 
 # -- UDP sequence matching ----------------------------------------------------
@@ -493,6 +563,7 @@ async def test_driver_status_exposes_control_path_and_health():
     client = make_client(camera, outcomes=[True])
     assert await client.connect()
     driver, cgi = make_driver(client)
+    driver._client = SimpleNamespace(get=AsyncMock(side_effect=asyncio.TimeoutError))
     status = await driver.get_status()
     assert status["control_path"] == "visca"
     assert status["pan"] == 20.0 and status["tilt"] == -8.89
@@ -501,7 +572,7 @@ async def test_driver_status_exposes_control_path_and_health():
     camera.drop()
     await client.get_zoom()
     status = await driver.get_status()
-    assert status["control_path"] == "cgi"
+    assert status["connected"] is False
+    assert status["control_path"] == "none"
     assert status["health"]["visca"]["connected"] is False
-    assert status["health"]["http_cgi"]["fallbacks"] >= 1
     await client.close()

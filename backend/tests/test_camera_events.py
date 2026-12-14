@@ -27,6 +27,7 @@ async def test_camera_connect_failure(rig, monkeypatch, raises):
             await service.connect_camera(7)
     else:
         assert not await service.connect_camera(7)
+    assert 7 in service._drivers
     assert queue.get_nowait() == {"event": "CAMERA_CONNECTION_FAILED", "payload": {"camera_id": 7}}
     assert queue.empty()
 

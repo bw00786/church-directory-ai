@@ -23,6 +23,8 @@ export interface RegisteredCamera {
   name: string
   host: string | null
   connected: boolean
+  reachable?: boolean
+  connection_detail?: string
 }
 
 const FALLBACK_CAMERAS: RegisteredCamera[] = [{ camera_id: 1, name: 'Camera 1', host: null, connected: false }]
@@ -72,8 +74,9 @@ export function CameraPanels({ presets }: CameraPanelsProps) {
             <Chip
               size="small"
               variant="outlined"
-              label={camera.connected ? 'connected' : 'not connected'}
-              color={camera.connected ? 'success' : 'default'}
+              label={camera.connected ? 'connected' : camera.reachable ? 'reachable, not verified' : 'not connected'}
+              color={camera.connected ? 'success' : camera.reachable ? 'warning' : 'default'}
+              title={camera.connection_detail}
             />
           </Stack>
           <CameraJoystick cameraId={camera.camera_id} presets={presets} />

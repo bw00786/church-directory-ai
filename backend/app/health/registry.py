@@ -2,8 +2,8 @@
 
 Pulls each subsystem's own status accessor (defensively: a broken accessor is a
 ``degraded`` component, never an exception) and reduces them to one readiness
-verdict. Nothing here triggers inference, hardware I/O or network calls beyond
-one cheap ``SELECT 1`` on the database, so it is safe to poll every few seconds.
+verdict. Camera health performs read-only liveness probes; the database probe
+runs one cheap ``SELECT 1``, so the endpoint is safe to poll every few seconds.
 
 Each component is reported as::
 
@@ -54,12 +54,28 @@ def _atem() -> dict:
 def _cameras() -> dict:
     from app.cameras.service import camera_service
 
-    cameras = camera_service.list_cameras()
+    return _camera_component(camera_service.list_cameras())
+
+
+def _camera_component(cameras: list[dict]) -> dict:
     if not cameras:
         return _component("off", "no cameras configured", cameras=[])
     connected = [c for c in cameras if c.get("connected")]
-    status = "ok" if len(connected) == len(cameras) else ("degraded" if connected else "down")
-    return _component(status, f"{len(connected)}/{len(cameras)} connected", cameras=cameras)
+    reachable = [c for c in cameras if c.get("reachable")]
+    unchecked = [
+        c for c in cameras
+        if c.get("connection_detail") in {"not checked", "last camera check is stale"}
+    ]
+    if len(connected) == len(cameras):
+        status = "ok"
+    elif connected or reachable or unchecked:
+        status = "degraded"
+    else:
+        status = "down"
+    detail = f"{len(connected)}/{len(cameras)} verified; {len(reachable)}/{len(cameras)} reachable"
+    if unchecked:
+        detail += f"; {len(unchecked)} need a fresh probe"
+    return _component(status, detail, cameras=cameras)
 
 
 def _easyworship() -> dict:
@@ -202,5 +218,14 @@ def overall_status(components: Dict[str, dict]) -> str:
 
 
 async def component_health_async() -> Dict[str, dict]:
-    """Run the probes off the event loop (the database probe does real I/O)."""
-    return await asyncio.to_thread(component_health)
+    """Run blocking probes off-loop and live camera probes on the app loop."""
+    components = await asyncio.to_thread(component_health)
+    try:
+        from app.cameras.service import camera_service
+
+        cameras = await camera_service.probe_cameras()
+        components["cameras"] = _camera_component(cameras)
+    except Exception as exc:  # noqa: BLE001 - a failing probe is itself a finding
+        logger.warning("health probe failed", component="cameras", error=str(exc))
+        components["cameras"] = _component("degraded", f"probe failed: {exc}")
+    return components

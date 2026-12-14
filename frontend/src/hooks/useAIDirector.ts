@@ -104,7 +104,7 @@ export interface AiDirectorStatus {
   /** The mode that resume() restores, while paused. */
   paused_from?: AiDirectorMode | null
   context: ServiceContextSnapshot
-  pending_actions: PendingAction[]
+  pending_actions?: PendingAction[] | null
   last_cycle?: LastCycle
   adaptive_confidence?: AdaptiveConfidenceStatus
   perception?: PerceptionStatus

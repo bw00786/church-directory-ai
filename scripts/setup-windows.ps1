@@ -96,6 +96,10 @@ Write-Host "  Frontend dependencies installed" -ForegroundColor Green
 
 cd ..
 
+# Register weekly log retention and clean up existing stale logs.
+Write-Host "`nSetting up weekly log cleanup..." -ForegroundColor Cyan
+& (Join-Path $PSScriptRoot "install-log-purge-task.ps1")
+
 # Docker check
 Write-Host "`nChecking Docker installation..." -ForegroundColor Cyan
 if (Get-Command docker -ErrorAction SilentlyContinue) {

@@ -106,7 +106,8 @@ export function PendingActionRow({ action, fetchedAt, now, onApprove, onReject }
 export function AIDirectorPanel() {
   const { status, fetchedAt, setMode, pause, resume, approve, reject } = useAIDirector()
   const [now, setNow] = useState(() => Date.now())
-  const hasPending = (status?.pending_actions.length ?? 0) > 0
+  const pendingActions = status?.pending_actions ?? []
+  const hasPending = pendingActions.length > 0
 
   // Tick once a second while proposals are pending so TTL countdowns move between polls.
   useEffect(() => {
@@ -305,7 +306,7 @@ export function AIDirectorPanel() {
               {status.mode === 'ai_directed' ? 'Held Actions (waiting for pacing)' : 'Pending Actions (Assisted mode)'}
             </Typography>
             <Stack spacing={1} sx={{ mt: 1 }} role="list" aria-label="Pending AI proposals">
-              {status.pending_actions.map((action) => (
+              {pendingActions.map((action) => (
                 <PendingActionRow
                   key={action.id}
                   action={action}
