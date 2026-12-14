@@ -9,6 +9,7 @@ This is a production-grade system designed for churches to automate and assist i
 ### Key Capabilities
 
 - **Blackmagic ATEM Control** — Program/Preview switching, Cut/Auto transitions, streaming, recording. The switcher takes a new DHCP address each time it boots, so a built-in resolver discovers it by MAC on your subnets (`ATEM_RESOLVE_SUBNETS`) — no `.env` edit or backend restart between Sundays.
+- **Livestream health monitoring** — Watches the ATEM's RTMP stream through the bridge (cache fill, on-air timer, bitrate, status, stream key present) and alerts the operator's headset when the stream is failing even though the ATEM still shows ON AIR: cache building, timer frozen, stuck connecting, or telemetry lost. Network probes from the PC (router, DNS, streaming server, ATEM) name the likely cause, e.g. an ATEM-only outbound failure versus a church internet outage. A one-click pre-service stream check catches a missing stream key before worship ([docs/livestream-health.md](docs/livestream-health.md))
 - **PTZOptics Camera Control** — Full driver over VISCA-over-IP (TCP/UDP) + HTTP-CGI: pan/tilt/zoom, presets, and press-and-hold joystick
 - **Scripted Service Director** — Runs a Sunday cue sheet that drives the ATEM and PTZOptics camera, advancing manually, on a timer, on song-end, or by AI decision
 - **EasyWorship Slide Control** — Drives EasyWorship 7.3+ over its native Remote Control TCP protocol (the same channel as EW's Stream Deck plug-in): no window focus, absolute `gotoSchedule`/`gotoSlide` jumps, and live position read-back so every slide change is confirmed. The EasyWorship PC is found over mDNS and rediscovered when its DHCP address changes. Keystroke injection remains as a fallback
@@ -132,7 +133,9 @@ a read-only test tool through the chat endpoint.
 The dashboard now has a **Voice Attention** panel: enable/disable, mute,
 repeat, test, queue, priority, feedback and read-only routing status. The
 modular backend speaks only deterministic attention/warning/critical events;
-routine decisions and successful operations stay silent. The LLM cannot send
+routine decisions and successful operations stay silent. Livestream health
+alerts (`LIVESTREAM_WARNING` / `LIVESTREAM_CRITICAL`) are spoken and clear
+themselves when the stream recovers. The LLM cannot send
 arbitrary speech or execute actions through the voice service.
 
 Playback defaults **disabled**, with `attention_only` as the default mode.
@@ -224,6 +227,7 @@ roster, reports live status, and controls supported functions through typed tool
 | Subsystem | Tools |
 | --- | --- |
 | ATEM | `atem_show_source("camera"\|"slides", cut\|auto)`, `atem_set_program_input(input_id)`, `atem_set_preview`, `atem_cut`, `atem_auto`, `get_atem_status` |
+| Livestream | `get_livestream_health` (stream state, timer, cache, firing rules, likely cause), `run_stream_preflight` (pre-service stream check); both read-only |
 | PTZOptics | `camera_move_to_role` (pastor/liturgist/vocalist/congregation/choir/wide), `camera_move_to_preset`, `camera_move_absolute`, `camera_nudge` (timed, auto-stop), `camera_stop`, `get_camera_state`, `list_camera_roles` |
 | EasyWorship | `easyworship_select_item(label)`, `easyworship_goto_slide(n)`, `easyworship_slide_action`, `get_easyworship_status`, `list_easyworship_items` |
 | Yamaha MGX16 | `get_mixer_channel_activity(channel)` reports fresh signal-meter activity only, not audio content; `get_mixer_status`; software-DSP controls: `mixer_set_hpf`, `mixer_eq`, `mixer_compressor`, `mixer_trim`, `mixer_kill_feedback`, `mixer_set_feedback_guard`, `mixer_set_mix_keeper`, `mixer_analyze_and_advise`, `mixer_command`, `mixer_reset_dsp` |
@@ -342,13 +346,16 @@ cmake --build atem-bridge/build --config Release
 ```
 
 See [atem-bridge/README.md](atem-bridge/README.md) for endpoints, environment
-variables, and troubleshooting.
+variables, and troubleshooting. Rebuild the bridge after upgrading: livestream
+health monitoring needs its `GET /stream/diagnostics` endpoint, and the System
+Status panel reports "rebuild atem-bridge" until it is present.
 
 ## Documentation
 
 - [Architecture](docs/architecture.md) — System design and data flow
 - [Current Architecture (pre-AI-Director)](docs/current-architecture.md) — System snapshot before the AI Service Director layer
 - [ATEM Integration](docs/atem.md) — ATEM bridge and control
+- [Livestream health](docs/livestream-health.md) — Stream stall/cache alerts, likely-cause diagnosis, pre-service stream check
 - [Camera Control](docs/cameras.md) — PTZOptics VISCA/HTTP-CGI driver, joystick, calibration
 - [Service Director](docs/director.md) — Cue sheet, scheduler, AI advances, mixer wiring
 - [AI Service Director](docs/ai-director.md) — Audio VAD, Ollama decisions, action engine, modes, replay

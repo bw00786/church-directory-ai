@@ -144,8 +144,13 @@ The bridge maintains:
 - Streaming state
 - Recording state
 - Transition state
+- Recent RTMP status transitions (last 50, for `/stream/diagnostics`)
 
-State is updated via SDK callbacks and cached for HTTP responses.
+State is updated via SDK callbacks and cached for HTTP responses. Stream
+telemetry (cache, bitrate, duration, timecode) is read from the SDK on each
+`/stream/diagnostics` request, which also calls `RequestDuration()` so the next
+request sees the timer advance. Those frequent telemetry callbacks do not
+update `last_change`.
 
 ## Thread Safety
 

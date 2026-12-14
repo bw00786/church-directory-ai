@@ -202,6 +202,15 @@ app/
 │   ├── service.py       # AtemService business logic
 │   └── events.py        # ATEM event definitions
 │
+├── diagnostics/         # Livestream health (docs/livestream-health.md)
+│   ├── stream_health.py # Deterministic rules + likely-cause diagnosis
+│   ├── network.py       # Router/DNS/ingest/ATEM probes from this PC
+│   ├── monitor.py       # Poll loop, LIVESTREAM_* events, incidents
+│   └── preflight.py     # Pre-service stream check
+│
+├── health/
+│   └── registry.py      # /health/ready component aggregation
+│
 ├── cameras/             # Camera abstraction layer
 │   ├── models.py        # Camera state models
 │   ├── service.py       # Camera service
@@ -352,6 +361,11 @@ API_ADMIN_KEY=              # admin key
 # ATEM Bridge
 ATEM_BRIDGE_HOST=127.0.0.1
 ATEM_BRIDGE_PORT=8090
+
+# Livestream health (docs/livestream-health.md)
+STREAM_HEALTH_ENABLED=true
+NETWORK_GATEWAY_IP=192.168.4.1   # church router; blank skips that probe
+# STREAM_CACHE_CRITICAL=0.80, STREAM_STALL_SECONDS=15, ... (thresholds)
 
 # Database
 POSTGRES_HOST=localhost

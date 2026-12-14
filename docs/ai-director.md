@@ -687,8 +687,11 @@ Config: `SERVICE_END_ENABLED`,
   | 0 | Successful actions, normal VAD/transcripts/decisions | Audit only |
   | 1 | Non-critical uncertainty, unknown event types | Audit and panel only |
   | 2 | Operator decision required with medium/high consequence | Speak |
-  | 3 | Hardware/execution failure or state mismatch | Speak |
-  | 4 | Stream/record failure, policy violation, critical state loss | Immediate queue priority and headset tone |
+  | 3 | Hardware/execution failure or state mismatch, livestream cache building (`LIVESTREAM_WARNING`) | Speak |
+  | 4 | Stream/record failure, livestream stalled (`LIVESTREAM_CRITICAL`), policy violation, critical state loss | Immediate queue priority and headset tone |
+
+  `LIVESTREAM_RECOVERED` resolves the matching livestream alert, so it is not
+  repeated once the stream recovers ([livestream-health.md](livestream-health.md)).
 
   Confidence alone never triggers speech. `off` suppresses playback; `testing`
   also speaks level 1; `emergency` speaks critical only. Master mute suppresses

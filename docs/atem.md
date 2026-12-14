@@ -189,6 +189,14 @@ The mock ATEM supports it. `/status` also carries per-input `program_tally` /
 `preview_tally`, `last_change` (Unix time of the last SDK callback) and
 `capabilities`.
 
+**Livestream telemetry.** The livestream health monitor reads
+`GET /stream/diagnostics` from the bridge every 2 s through
+`AtemService.get_stream_telemetry()`. An older bridge without the endpoint
+raises `AtemFeatureUnsupported`, and the **Livestream** health row asks for a
+bridge rebuild. Backend routes: `GET /atem/stream/diagnostics`,
+`GET /atem/stream/incidents`, `POST /atem/stream/preflight` and the mock-only
+`POST /atem/stream/simulate-fault`. See [livestream-health.md](livestream-health.md).
+
 ### State Verification
 
 After every command, the service:
@@ -269,6 +277,8 @@ In `.env`:
 ATEM_IP=192.168.30.20
 ATEM_BRIDGE_HOST=127.0.0.1
 ATEM_BRIDGE_PORT=8090
+STREAM_HEALTH_ENABLED=true        # livestream monitor (docs/livestream-health.md)
+NETWORK_GATEWAY_IP=192.168.4.1    # church router, for stream-failure diagnosis
 ```
 
 ## Error Handling
@@ -345,6 +355,11 @@ AUTONOMOUS_RECORDING=false
 
 If enabled, the policy engine still enforces cooldowns and prevents rapid toggling.
 
+**Stream health.** The ATEM can report ON AIR while nothing reaches viewers:
+the stream timer stays frozen and the cache fills. The livestream health monitor
+alerts on that ([livestream-health.md](livestream-health.md)), and the
+pre-service stream check catches an empty stream key.
+
 ## Testing
 
 ### Mock ATEM
@@ -392,6 +407,19 @@ For Windows production setup, see [deployment-windows.md](deployment-windows.md)
 2. Verify network connectivity: `ping 192.168.30.20`
 3. Ensure ATEM is powered on and booted
 4. Check Windows firewall
+
+### ON AIR but Viewers See Nothing
+
+The **Livestream** row or headset reports a stalled stream: timer at
+00:00:00, cache rising.
+
+1. Read the diagnosis (`GET /atem/stream/diagnostics` or the System Status
+   tooltip). `ATEM_OUTBOUND_FAILURE` means the PC reaches the internet and the
+   streaming server but the ATEM's stream does not get out.
+2. Stop the stream, check the ATEM's network settings, then power-cycle the ATEM.
+3. Confirm the stream key is still set (a power cycle has wiped it), then
+   **File > Save Startup State** in ATEM Software Control.
+4. Run the pre-service stream check, then start the stream and watch the timer.
 
 ### Bridge HTTP Failures
 
