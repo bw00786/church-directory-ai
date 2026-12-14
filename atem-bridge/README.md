@@ -87,6 +87,7 @@ By default the bridge starts the HTTP server and waits for the backend to call
 | POST   | `/cut`           | Cut transition                       |
 | POST   | `/auto`          | Auto transition                      |
 | GET    | `/stream/status` | Streaming state                      |
+| GET    | `/stream/diagnostics` | Read-only RTMP telemetry: state/error, cache (0-1), bitrate (bps), duration (frames), timecode, service, ingest host, `key_configured` (never the key), recent status transitions. See `docs/livestream-health.md` |
 | POST   | `/stream/start`  | Start streaming                      |
 | POST   | `/stream/stop`   | Stop streaming                       |
 | GET    | `/record/status` | Recording state                      |
@@ -143,8 +144,13 @@ The bridge maintains:
 - Streaming state
 - Recording state
 - Transition state
+- Recent RTMP status transitions (last 50, for `/stream/diagnostics`)
 
-State is updated via SDK callbacks and cached for HTTP responses.
+State is updated via SDK callbacks and cached for HTTP responses. Stream
+telemetry (cache, bitrate, duration, timecode) is read from the SDK on each
+`/stream/diagnostics` request, which also calls `RequestDuration()` so the next
+request sees the timer advance. Those frequent telemetry callbacks do not
+update `last_change`.
 
 ## Thread Safety
 

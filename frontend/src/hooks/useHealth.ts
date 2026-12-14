@@ -60,6 +60,7 @@ export function useHealth(intervalMs = 5000): HealthState {
 export const COMPONENT_LABELS: Record<string, string> = {
   database: 'Database',
   atem: 'ATEM switcher',
+  livestream: 'Livestream',
   cameras: 'PTZ cameras',
   easyworship: 'EasyWorship',
   mixer: 'Mixer meters',

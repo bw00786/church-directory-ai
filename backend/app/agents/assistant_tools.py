@@ -192,6 +192,28 @@ async def get_atem_status() -> str:
 
 
 @tool
+def get_livestream_health() -> str:
+    """Get livestream health: ATEM stream state, timer, cache %, bitrate, stream key configured,
+    any firing alert rules, and the likely cause with a recommended fix. Read-only."""
+    from app.diagnostics.monitor import stream_health_monitor
+
+    report = stream_health_monitor.report()
+    return _ok({k: report[k] for k in ("level", "telemetry", "rules", "diagnosis", "network", "unsupported")})
+
+
+@tool
+async def run_stream_preflight() -> str:
+    """Run the pre-service livestream check (stream key, streaming service, router, DNS,
+    streaming server reachable, ATEM ping). Read-only; safe to run any time."""
+    from app.diagnostics.preflight import run_preflight
+
+    try:
+        return _ok(await run_preflight(get_atem_service_instance()))
+    except Exception as e:
+        return _err(str(e))
+
+
+@tool
 def get_vision_status() -> str:
     """Get the current vision subsystem status (active, camera count, fps)."""
     return _ok(vision_manager.get_status())
@@ -746,6 +768,8 @@ QUERY_TOOLS = [
     list_roster,
     get_director_status,
     get_atem_status,
+    get_livestream_health,
+    run_stream_preflight,
     get_vision_status,
     list_cameras,
     get_camera_state,

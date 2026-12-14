@@ -194,6 +194,13 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Failed to start ATEM auto-connect task")
 
+    # Livestream health: alerts when the ATEM stream cache fills or its timer stalls.
+    try:
+        from app.diagnostics.monitor import stream_health_monitor
+        await stream_health_monitor.start()
+    except Exception:
+        logger.exception("Failed to start livestream health monitor")
+
     # ATEM/EasyWorship came up after the context sync: seed program/item now.
     try:
         from app.director.context_sync import context_sync
@@ -215,7 +222,12 @@ async def lifespan(app: FastAPI):
         logger.exception("Failed to register cameras from the rig profile")
 
     yield
-    
+
+    try:
+        from app.diagnostics.monitor import stream_health_monitor
+        await stream_health_monitor.stop()
+    except Exception:
+        logger.exception("Failed to stop livestream health monitor")
     try:
         await get_atem_service_instance().stop()
     except Exception:

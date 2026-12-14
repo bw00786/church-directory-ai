@@ -5,6 +5,37 @@ All notable changes to the Church Production Director. Versions follow
 (`make version` checks `pyproject.toml` and `package.json` agree). Tag a release
 with `git tag vX.Y.Z && git push --tags` to run the release workflow.
 
+## Unreleased
+
+### Livestream health monitoring
+
+Follows a December 2026 Sunday on which the ATEM showed ON AIR with its stream
+timer stuck at 00:00:00 and its cache at 100%, and nothing alerted.
+See [docs/livestream-health.md](docs/livestream-health.md).
+
+- **ATEM bridge:** new read-only `GET /stream/diagnostics` (SDK
+  `IBMDSwitcherStreamRTMP`): state/error, cache (0-1), encoding bitrate,
+  duration and timecode, service, ingest host, whether a stream key is set
+  (never the key), and recent status transitions. `/status.capabilities`
+  gains `stream_telemetry`. Frequent cache, bitrate and timer callbacks no
+  longer count as switcher state changes. **Rebuild the bridge.**
+- **Rules:** a deterministic monitor (`app/diagnostics`) raises
+  `LIVESTREAM_WARNING` / `LIVESTREAM_CRITICAL` when the cache fills, the
+  on-air timer stops advancing, the stream is stuck connecting, the SDK
+  reports an error, or telemetry is lost. `LIVESTREAM_RECOVERED` clears them.
+  Thresholds are `STREAM_*` settings.
+- **Diagnosis:** on a critical finding the PC probes the router, DNS, the
+  streaming server and the ATEM, and names a likely cause
+  (e.g. `ATEM_OUTBOUND_FAILURE`, `STREAM_KEY_MISSING`, `UPLOAD_BACKPRESSURE`).
+- **Operator:** headset alerts; a **Livestream** row in `/health/ready`; a
+  *Pre-service stream check* button (`POST /atem/stream/preflight`); assistant
+  tools `get_livestream_health` and `run_stream_preflight`; incident history at
+  `GET /atem/stream/incidents`.
+- **Rehearsal:** `POST /atem/stream/simulate-fault` (mock ATEM only) replays
+  the failure.
+- **New settings:** `STREAM_HEALTH_ENABLED`, `NETWORK_GATEWAY_IP` (set it to
+  the church router) and the optional `STREAM_*` thresholds.
+
 ## 1.1.0 — 2026-10-30
 
 A product-hardening release: the first version intended to be installed at a

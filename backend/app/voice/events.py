@@ -18,9 +18,13 @@ WARNINGS = {
     "TOOL_EXECUTION_FAILED": "execution_failure",
     "AI_DIRECTOR_DEGRADED": "perception_degraded",
     "SLIDE_VERIFY_UNKNOWN": "slide_unconfirmed",
+    "LIVESTREAM_WARNING": "stream_degraded",
 }
 CRITICALS = {"STREAM_FAILURE": "stream_failure", "RECORDING_FAILURE": "recording_failure",
-             "POLICY_VIOLATION": "policy_violation", "CRITICAL_STATE_LOST": "state_mismatch"}
+             "POLICY_VIOLATION": "policy_violation", "CRITICAL_STATE_LOST": "state_mismatch",
+             "LIVESTREAM_CRITICAL": "stream_stalled"}
+# LIVESTREAM_RECOVERED payload "resolves" names the voice event type it clears.
+RESOLVABLE = {"stream_stalled", "stream_degraded"}
 ROUTINE = {"AI_DECISION", "AUDIO_STARTED", "AUDIO_STOPPED", "TRANSCRIPT", "PTZ_PRESTAGED",
            "AI_ACTION_APPROVED", "AI_ACTION_PROPOSED", "EASYWORSHIP_STATE", "SERVICE_ENDED",
            "SERVICE_ENDING", "SERVICE_SHUTDOWN_BUNDLE", "AI_DIRECTOR_MODE_CHANGED",
@@ -63,6 +67,8 @@ def from_bus(message: dict) -> AttentionInput | None:
                               approval_token=data.get("token"), **base)
     if name in ("AI_ACTIONS_PENDING_APPROVAL", "AI_ACTION_REJECTED"):
         return AttentionInput(event_type="attention_required", operator_required=True, consequence="medium", **base)
+    if name == "LIVESTREAM_RECOVERED" and data.get("resolves") in RESOLVABLE:
+        return AttentionInput(event_type=data["resolves"], resolved=True, routine=True, **base)
     if name == "PERCEPTION_RESTORED":
         return AttentionInput(event_type="perception_degraded", resolved=True, routine=True, **base)
     if name == "ASSISTANT_CONFIRMATION_RESOLVED":

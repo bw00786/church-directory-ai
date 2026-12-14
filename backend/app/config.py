@@ -188,6 +188,27 @@ class Settings(BaseSettings):
     atem_probe_timeout_seconds: float = 1.5
     # Bridge /status poll interval; drives PROGRAM_CHANGED / PREVIEW_CHANGED latency.
     atem_poll_seconds: float = 1.0
+    # Livestream health monitor (app.diagnostics; docs/livestream-health.md).
+    # Reads RTMP telemetry from the bridge (/stream/diagnostics) and raises
+    # LIVESTREAM_WARNING / LIVESTREAM_CRITICAL. Thresholds are starting points;
+    # tune them against real services.
+    stream_health_enabled: bool = True
+    stream_health_poll_seconds: float = 2.0
+    stream_cache_warn: float = 0.50            # cache fraction (0-1) ...
+    stream_cache_warn_seconds: float = 10.0    # ... sustained this long -> warning
+    stream_cache_critical: float = 0.80
+    stream_cache_critical_seconds: float = 15.0
+    # On air but the duration/timer has not advanced for this long -> critical.
+    stream_stall_seconds: float = 15.0
+    # Stuck in "connecting" for this long -> critical.
+    stream_connecting_seconds: float = 20.0
+    # No fresh telemetry from the bridge for this long while on air -> critical.
+    stream_telemetry_stale_seconds: float = 10.0
+    # Network probes run from this PC when a stream problem is detected and by
+    # the pre-service check. Blank gateway = skip that probe.
+    network_gateway_ip: str = ""
+    network_dns_probe_host: str = "www.google.com"
+    network_probe_timeout_seconds: float = 3.0
     # ATEM IP resolver: the switcher takes a new DHCP address when power-cycled,
     # so discover it by MAC on the configured subnets instead of pinning ATEM_IP.
     atem_resolve_enabled: bool = True

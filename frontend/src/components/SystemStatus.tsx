@@ -23,6 +23,24 @@ const COLOR: Record<ComponentStatus | 'unknown', ChipColor> = {
   unknown: 'default',
 }
 
+interface PreflightCheck {
+  id: string
+  label: string
+  status: 'pass' | 'warn' | 'fail'
+  detail: string
+}
+
+interface PreflightResponse {
+  status: 'pass' | 'warn' | 'fail'
+  checks: PreflightCheck[]
+}
+
+const PREFLIGHT_COLOR: Record<PreflightCheck['status'], ChipColor> = {
+  pass: 'success',
+  warn: 'warning',
+  fail: 'error',
+}
+
 interface OllamaResponse {
   ok?: boolean
   model?: string
@@ -33,7 +51,8 @@ interface OllamaResponse {
 /**
  * Pre-service checklist: one row per backend component from GET /health/ready
  * (database, ATEM, cameras, EasyWorship, mixer, audio, Ollama, AI Director,
- * slide verification, voice) plus an on-demand Ollama inference test.
+ * slide verification, voice, livestream) plus an on-demand Ollama inference
+ * test and the pre-service livestream check (POST /atem/stream/preflight).
  */
 export function SystemStatus() {
   const { ready, backendDown } = useHealth()
@@ -42,6 +61,25 @@ export function SystemStatus() {
     text: 'not tested',
   })
   const [testing, setTesting] = useState(false)
+  const [preflight, setPreflight] = useState<PreflightResponse | null>(null)
+  const [preflightError, setPreflightError] = useState<string | null>(null)
+  const [checking, setChecking] = useState(false)
+
+  // Pre-service livestream check: stream key, service, router, DNS, ingest, ATEM ping.
+  const runPreflight = useCallback(async () => {
+    setChecking(true)
+    setPreflightError(null)
+    try {
+      const res = await apiFetch('/atem/stream/preflight', { method: 'POST' })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      setPreflight((await res.json()) as PreflightResponse)
+    } catch (e) {
+      setPreflight(null)
+      setPreflightError(e instanceof Error ? e.message : 'failed')
+    } finally {
+      setChecking(false)
+    }
+  }, [])
 
   // On-demand only: runs a real (short) inference on the configured Ollama.
   const testOllama = useCallback(async () => {
@@ -91,6 +129,19 @@ export function SystemStatus() {
               </Button>
             }
           />
+          <Row
+            label="Pre-service stream check"
+            level={preflightError ? 'error' : preflight ? PREFLIGHT_COLOR[preflight.status] : 'default'}
+            text={preflightError ?? preflight?.status ?? 'not run'}
+            action={
+              <Button size="small" onClick={runPreflight} disabled={checking || backendDown}>
+                {checking ? 'Checking...' : 'Check'}
+              </Button>
+            }
+          />
+          {preflight?.checks.map((c) => (
+            <Row key={c.id} label={`  ${c.label}`} level={PREFLIGHT_COLOR[c.status]} text={c.status} tooltip={c.detail} />
+          ))}
         </Stack>
       </CardContent>
     </Card>

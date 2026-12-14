@@ -660,6 +660,31 @@ class AtemService:
             logger.error("Error setting mic mute", mic_id=mic_id, error=str(e))
             raise
 
+    async def get_stream_telemetry(self) -> dict:
+        """Read-only RTMP telemetry (bridge ``GET /stream/diagnostics``).
+
+        Raises ``ConnectionError`` when not connected and
+        ``AtemFeatureUnsupported`` when the bridge predates stream telemetry
+        (rebuild atem-bridge). Units follow the ATEM SDK: ``cache_used`` 0-1,
+        ``encoding_bitrate_bps`` bits/s, ``duration_frames`` frames.
+        """
+        if not self._connected:
+            raise ConnectionError("ATEM not connected")
+        if self.mock:
+            return await self._mock_client.stream_diagnostics()
+        if self._capabilities and self._capabilities.get("stream_telemetry") is False:
+            raise AtemFeatureUnsupported("ATEM bridge does not report stream telemetry")
+        response = await self._client.get(f"{self.bridge_url}/stream/diagnostics", timeout=3.0)
+        if response.status_code in (404, 405, 501):
+            raise AtemFeatureUnsupported(
+                "ATEM bridge has no /stream/diagnostics endpoint; rebuild atem-bridge"
+            )
+        response.raise_for_status()
+        data = self._json(response)
+        if "supported" not in data:
+            raise ConnectionError(data.get("error") or "unexpected stream diagnostics response")
+        return data
+
     async def start_stream(self) -> bool:
         """Start streaming.
         

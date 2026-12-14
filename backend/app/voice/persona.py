@@ -14,6 +14,8 @@ def message_for(event: AttentionInput, priority: Priority, operator: str) -> str
         "camera_failure": f"{camera} isn't responding. Please check the camera controls.",
         "state_mismatch": "I can't confirm the expected production state. Please check the monitor.",
         "stream_failure": "The stream appears to have disconnected. I need your attention.",
+        "stream_stalled": "The livestream has stalled. The ATEM isn't getting the stream out. Please check the livestream panel.",
+        "stream_degraded": "The livestream cache is building up. The upload may be struggling.",
         "recording_failure": "Recording may have stopped. Please check the recorder.",
         "perception_degraded": "A production input is degraded. Please check the monitoring panel.",
         "mixer_failure": "The mixer connection needs attention. Please check the mixer panel.",

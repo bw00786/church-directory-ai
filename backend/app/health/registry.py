@@ -51,6 +51,41 @@ def _atem() -> dict:
     return _component("down", "not connected", mock=mock)
 
 
+def _livestream() -> dict:
+    if not getattr(settings, "stream_health_enabled", True):
+        return _component("off", "livestream monitor disabled")
+    from app.diagnostics.monitor import stream_health_monitor
+
+    return _livestream_component(stream_health_monitor.report())
+
+
+def _livestream_component(report: dict) -> dict:
+    """Map the stream health monitor report to a readiness row."""
+    telemetry = report.get("telemetry")
+    level = report.get("level", "ok")
+    diagnosis = (report.get("diagnosis") or {}).get("summary", "")
+    if report.get("unsupported"):
+        return _component("degraded", "ATEM bridge lacks stream telemetry; rebuild atem-bridge")
+    if telemetry is None:
+        return _component("degraded" if report.get("running") else "off", "no stream telemetry yet")
+    status_for_mock = "mock" if report.get("mock") else "ok"
+    if level == "critical":
+        return _component("down", diagnosis, level=level, diagnosis_code=report["diagnosis"]["code"])
+    if level == "warning":
+        return _component("degraded", diagnosis, level=level, diagnosis_code=report["diagnosis"]["code"])
+    if not telemetry.get("key_configured"):
+        return _component("degraded", "no stream key configured on the ATEM")
+    if telemetry.get("on_air"):
+        mbps = telemetry.get("encoding_bitrate_bps", 0) / 1_000_000
+        return _component(
+            status_for_mock,
+            f"on air {telemetry.get('timecode') or ''}; cache {telemetry.get('cache_used', 0) * 100:.0f}%; "
+            f"{mbps:.1f} Mbps",
+        )
+    service = telemetry.get("service_name") or telemetry.get("url_host") or "stream"
+    return _component(status_for_mock, f"off air; {service} configured")
+
+
 def _cameras() -> dict:
     from app.cameras.service import camera_service
 
@@ -191,6 +226,7 @@ def _database() -> dict:
 PROBES: Dict[str, Callable[[], dict]] = {
     "database": _database,
     "atem": _atem,
+    "livestream": _livestream,
     "cameras": _cameras,
     "easyworship": _easyworship,
     "mixer": _mixer,

@@ -304,8 +304,8 @@ JSON structured logs with:
 - `GET /health` — liveness (`{"status": "healthy", "version": "..."}`).
 - `GET /health/ready` — aggregated component health from
   [app/health/registry.py](../backend/app/health/registry.py): database, ATEM,
-  cameras, EasyWorship, mixer meters, USB audio, Ollama, AI Director, slide
-  verification, voice. Each reports `ok` / `mock` / `off` / `degraded` / `down`
+  livestream, cameras, EasyWorship, mixer meters, USB audio, Ollama, AI
+  Director, slide verification, voice. Each reports `ok` / `mock` / `off` / `degraded` / `down`
   with a one-line detail; the top-level `status` is `ready`, `degraded` or
   `not_ready`. Never triggers inference. The operator UI's status chip and the
   System Status checklist poll this every 5 s.
@@ -330,9 +330,19 @@ GET /health/ready
 Perception and control publish typed events on the in-process bus
 (`PROGRAM_CHANGED`, `PREVIEW_CHANGED`, `TRANSCRIPT`, `AUDIO_STARTED/STOPPED`,
 `PERCEPTION_DEGRADED/RESTORED`, `SLIDE_VERIFY_UNKNOWN`, `OPERATOR_SLIDE_ADVANCE`,
-`AI_DECISION`, ...). The AI director's context sync, the operator learning
-recorders and the WebSocket feeds are all subscribers, so every decision input
-is also observable.
+`AI_DECISION`, `LIVESTREAM_WARNING/CRITICAL/RECOVERED`, ...). The AI director's
+context sync, the operator learning recorders, the voice attention service and
+the WebSocket feeds are all subscribers, so every decision input is also
+observable.
+
+### Livestream health
+
+[app/diagnostics](../backend/app/diagnostics) polls the bridge's RTMP telemetry
+(`GET /stream/diagnostics`) every 2 s and applies deterministic rules: cache
+fill, on-air timer not advancing, stuck connecting, SDK error, telemetry lost.
+On a critical finding it probes the router, DNS, the streaming server and the
+ATEM from the PC to name a likely cause. It uses no LLM, so it keeps working
+when Ollama is down. See [livestream-health.md](livestream-health.md).
 
 ## Security
 

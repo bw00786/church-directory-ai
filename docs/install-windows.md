@@ -97,6 +97,20 @@ docker compose up -d          # PostgreSQL (first time; optional but recommended
   from `.env` when prompted.
 - Check <http://localhost:8000/health/ollama> once; it performs one bounded
   inference against the configured model.
+- Set `NETWORK_GATEWAY_IP` in `.env` to the church router (e.g. `192.168.4.1`)
+  so the livestream monitor can tell a church network outage from an
+  ATEM-only failure. The **Livestream** row shows "rebuild atem-bridge" if the
+  bridge predates stream telemetry.
+
+### Before every service
+
+About 20 minutes before worship, press **Check** on the System Status panel's
+*Pre-service stream check* row. It confirms a stream key is set on the ATEM
+(keys have been lost across an ATEM power cycle) and that the router, DNS and
+streaming server answer. Then start a short test stream and watch the ATEM
+timer advance: only that proves the ATEM itself can reach the internet. After
+any ATEM configuration change, use **File > Save Startup State** in ATEM
+Software Control. See [livestream-health.md](livestream-health.md).
 
 ## 7. Rehearse
 
@@ -108,6 +122,8 @@ Use the **Rehearsal** panel (or `POST /director/rehearsal/start`) to replay a
 recorded service through the AI with every action recorded instead of sent to
 hardware, and the **Service review** panel after each Sunday to see what the AI
 proposed, what was approved or held, and how the operator cut.
+With the mock ATEM, `POST /atem/stream/simulate-fault` rehearses the livestream
+alerts (`outbound_blocked`, `slow_upload`, `key_missing`, `none`).
 
 ## 8. Upgrade
 

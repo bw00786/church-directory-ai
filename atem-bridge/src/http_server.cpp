@@ -33,6 +33,7 @@ json StateToJson(const AtemState& state) {
         {"audio_mute", false},
         {"tally", true},
         {"last_change", true},
+        {"stream_telemetry", true},
     };
 
     return json{
@@ -46,6 +47,37 @@ json StateToJson(const AtemState& state) {
         {"timestamp", static_cast<long long>(state.timestamp)},
         {"last_change", static_cast<long long>(state.last_change)},
         {"capabilities", capabilities},
+    };
+}
+
+json StreamDiagnosticsToJson(const AtemStreamDiagnostics& diag) {
+    json events = json::array();
+    for (const auto& event : diag.recent_events) {
+        events.push_back({
+            {"timestamp", static_cast<long long>(event.timestamp)},
+            {"state", event.state},
+            {"error", event.error},
+        });
+    }
+    return json{
+        {"supported", diag.supported},
+        {"sdk_connected", diag.sdk_connected},
+        {"is_streaming", diag.is_streaming},
+        {"state", diag.state},
+        {"error", diag.error},
+        {"cache_used", diag.cache_used},
+        {"encoding_bitrate_bps", diag.encoding_bitrate},
+        {"duration_frames", diag.duration_frames},
+        {"timecode", diag.timecode},
+        {"service_name", diag.service_name},
+        {"url_host", diag.url_host},
+        {"key_configured", diag.key_configured},
+        {"video_bitrate_low_bps", diag.video_bitrate_low},
+        {"video_bitrate_high_bps", diag.video_bitrate_high},
+        {"can_stream_rtmps", diag.can_stream_rtmps},
+        {"last_status_change", static_cast<long long>(diag.last_status_change)},
+        {"timestamp", static_cast<long long>(diag.timestamp)},
+        {"recent_events", events},
     };
 }
 
@@ -204,6 +236,11 @@ void HttpServer::RegisterRoutes() {
 
     server.Get("/stream/status", [atem](const httplib::Request&, httplib::Response& res) {
         SendJson(res, json{{"streaming", atem->GetStreamingState()}});
+    });
+
+    // Read-only RTMP telemetry for the backend's livestream health monitor.
+    server.Get("/stream/diagnostics", [atem](const httplib::Request&, httplib::Response& res) {
+        SendJson(res, StreamDiagnosticsToJson(atem->GetStreamDiagnostics()));
     });
 
     server.Post("/stream/start", [atem](const httplib::Request&, httplib::Response& res) {

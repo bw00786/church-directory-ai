@@ -60,6 +60,7 @@ church with real hardware? Follow [docs/install-windows.md](docs/install-windows
 - **API Docs**: http://localhost:8000/docs
 - **Health**: http://localhost:8000/health/ready — every component with `ok` / `mock` / `off` / `degraded` / `down`
 - **ATEM Bridge**: http://127.0.0.1:8090
+- **Livestream health**: http://localhost:8000/atem/stream/diagnostics. Before each service press **Check** on the System Status panel's *Pre-service stream check* row ([docs/livestream-health.md](docs/livestream-health.md))
 
 The UI asks for the operator API key the first time (copy `API_KEY` from
 `.env`). The backend listens on `127.0.0.1` by default; set `API_HOST=0.0.0.0`
@@ -235,6 +236,7 @@ ATEM Mini Pro ISO
 - [Architecture](docs/architecture.md) — System design
 - [Backend Setup](docs/backend-setup.md) — Python development guide
 - [ATEM Integration](docs/atem.md) — ATEM bridge and control
+- [Livestream health](docs/livestream-health.md) — Stream alerts and the pre-service stream check
 - [Contributing](CONTRIBUTING.md) — How to contribute
 - [Phase 1 Complete](PHASE1_COMPLETE.md) — Setup summary
 

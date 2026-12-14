@@ -156,20 +156,30 @@ ULONG STDMETHODCALLTYPE StreamCallback::Release() {
 }
 
 HRESULT STDMETHODCALLTYPE StreamCallback::Notify(BMDSwitcherStreamRTMPEventType eventType) {
+    // Telemetry ticks (cache, bitrate, timecode, duration) arrive several
+    // times a second while on air; they are read on demand by
+    // GetStreamDiagnostics and must not count as switcher state changes.
+    switch (eventType) {
+        case bmdSwitcherStreamRTMPEventTypeEncodingBitrateChanged:
+        case bmdSwitcherStreamRTMPEventTypeCacheUsedChanged:
+        case bmdSwitcherStreamRTMPEventTypeTimecodeChanged:
+        case bmdSwitcherStreamRTMPEventTypeDurationChanged:
+            return S_OK;
+        default:
+            break;
+    }
     if (m_owner != nullptr) {
         m_owner->OnStreamingChanged();
     }
-    (void)eventType;
     return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE StreamCallback::NotifyStatus(BMDSwitcherStreamRTMPState stateType,
                                                        BMDSwitcherStreamRTMPError error) {
     if (m_owner != nullptr) {
+        m_owner->OnStreamStatus(StreamStateName(stateType), StreamErrorName(error));
         m_owner->OnStreamingChanged();
     }
-    (void)stateType;
-    (void)error;
     return S_OK;
 }
 
