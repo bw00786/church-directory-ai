@@ -64,7 +64,7 @@ jobs:
           cmake -B build -G "Visual Studio 17 2022" -A x64 -DATEM_SDK_DIR="$env:ATEM_SDK_DIR"
           cmake --build build --config Release
       - uses: actions/upload-artifact@v4
-        with: { name: atem-bridge, path: atem-bridge/build/Release/atem-bridge.exe }
+        with: { name: atem-bridge, path: atem-bridge/build/bin/Release/atem-bridge.exe }
 
   publish:
     needs: [check, frontend, backend]
