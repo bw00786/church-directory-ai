@@ -110,7 +110,9 @@ About 20 minutes before worship, press **Check** on the System Status panel's
 streaming server answer. Then start a short test stream and watch the ATEM
 timer advance: only that proves the ATEM itself can reach the internet. After
 any ATEM configuration change, use **File > Save Startup State** in ATEM
-Software Control. See [livestream-health.md](livestream-health.md).
+Software Control. If anything is off, ask the assistant to "troubleshoot the
+ATEM": it checks each layer from the bridge to the streaming server and lists
+next steps. See [livestream-health.md](livestream-health.md).
 
 ## 7. Rehearse
 

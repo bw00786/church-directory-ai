@@ -227,7 +227,7 @@ roster, reports live status, and controls supported functions through typed tool
 | Subsystem | Tools |
 | --- | --- |
 | ATEM | `atem_show_source("camera"\|"slides", cut\|auto)`, `atem_set_program_input(input_id)`, `atem_set_preview`, `atem_cut`, `atem_auto`, `get_atem_status` |
-| Livestream | `get_livestream_health` (stream state, timer, cache, firing rules, likely cause), `run_stream_preflight` (pre-service stream check); both read-only |
+| ATEM & livestream troubleshooting | `troubleshoot_atem` (checks each layer: bridge running, switcher session and last connect error, ATEM ping, stream telemetry, stream health and key, router/DNS/streaming server; returns ordered next steps), `get_livestream_health`, `get_stream_incidents`, `check_network_path`, `run_stream_preflight` (all read-only); fixes `request_atem_reconnect(rescan_address)` and `request_restart_stream` (confirmation-gated) |
 | PTZOptics | `camera_move_to_role` (pastor/liturgist/vocalist/congregation/choir/wide), `camera_move_to_preset`, `camera_move_absolute`, `camera_nudge` (timed, auto-stop), `camera_stop`, `get_camera_state`, `list_camera_roles` |
 | EasyWorship | `easyworship_select_item(label)`, `easyworship_goto_slide(n)`, `easyworship_slide_action`, `get_easyworship_status`, `list_easyworship_items` |
 | Yamaha MGX16 | `get_mixer_channel_activity(channel)` reports fresh signal-meter activity only, not audio content; `get_mixer_status`; software-DSP controls: `mixer_set_hpf`, `mixer_eq`, `mixer_compressor`, `mixer_trim`, `mixer_kill_feedback`, `mixer_set_feedback_guard`, `mixer_set_mix_keeper`, `mixer_analyze_and_advise`, `mixer_command`, `mixer_reset_dsp` |
@@ -239,7 +239,7 @@ preset IDs. The MGX16 tools cannot change the desk's physical gain, preamps, or
 faders. `mixer_trim` changes software-DSP trim in the USB return path and
 requires the DSP takeover to be engaged.
 
-High-risk actions — start/stop streaming or recording, ATEM mic mute,
+High-risk actions — start/stop/restart streaming, reconnecting the ATEM bridge, start/stop recording, ATEM mic mute,
 overwriting a PTZ preset, engaging the mixer DSP takeover — only register a
 pending confirmation (`request_*` tools); nothing executes until the operator
 clicks Confirm in the UI.

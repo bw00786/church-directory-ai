@@ -206,7 +206,9 @@ app/
 │   ├── stream_health.py # Deterministic rules + likely-cause diagnosis
 │   ├── network.py       # Router/DNS/ingest/ATEM probes from this PC
 │   ├── monitor.py       # Poll loop, LIVESTREAM_* events, incidents
-│   └── preflight.py     # Pre-service stream check
+│   ├── preflight.py     # Pre-service stream check
+│   ├── atem_troubleshoot.py  # Layered ATEM diagnosis + next steps
+│   └── remediation.py   # Confirmed fixes: reconnect bridge, restart stream
 │
 ├── health/
 │   └── registry.py      # /health/ready component aggregation

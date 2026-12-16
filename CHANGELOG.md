@@ -36,6 +36,20 @@ See [docs/livestream-health.md](docs/livestream-health.md).
 - **New settings:** `STREAM_HEALTH_ENABLED`, `NETWORK_GATEWAY_IP` (set it to
   the church router) and the optional `STREAM_*` thresholds.
 
+### ATEM troubleshooting tools for the assistant
+
+- `troubleshoot_atem` (also `GET /atem/troubleshoot`) checks each layer: bridge
+  process, switcher session and last connect error, ATEM ping, stream
+  telemetry, stream health and key, router/DNS/streaming server. It returns
+  ordered next steps from fixed rules.
+- Read-only `get_stream_incidents` and `check_network_path`;
+  `get_livestream_health` now includes recent stream status changes.
+- Confirmation-gated fixes: `request_atem_reconnect` (optionally rediscovers
+  the ATEM's IP) and `request_restart_stream` (stop, wait for idle, start).
+- `AtemService.last_connect_error` keeps the bridge's connect failure reason.
+- The system prompt adds a troubleshooting playbook: tool order, what only the
+  operator can do, and never handling stream keys.
+
 ## 1.1.0 — 2026-10-30
 
 A product-hardening release: the first version intended to be installed at a

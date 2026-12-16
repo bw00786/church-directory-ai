@@ -212,6 +212,14 @@ async def stream_preflight(atem: AtemService = Depends(get_atem_service)):
     return await run_preflight(atem)
 
 
+@router.get("/troubleshoot")
+async def troubleshoot(check_internet: bool = True, atem: AtemService = Depends(get_atem_service)):
+    """Layered ATEM diagnosis: bridge, switcher session, ATEM ping, telemetry, stream, internet path."""
+    from app.diagnostics.atem_troubleshoot import troubleshoot_atem
+
+    return await troubleshoot_atem(atem, probe_internet=check_internet)
+
+
 @router.post("/stream/simulate-fault")
 async def simulate_stream_fault(request: StreamFaultRequest, atem: AtemService = Depends(get_atem_service)):
     """Mock ATEM only: rehearse a livestream failure (outbound_blocked, slow_upload, key_missing, none)."""
