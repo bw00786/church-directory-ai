@@ -62,6 +62,9 @@ class AtemService:
         self._reconnect_enabled = False
         self._real_seen = False
         self._last_ip: Optional[str] = None
+        # Last bridge /connect failure (e.g. "ATEM connect failed: Incompatible
+        # ATEM firmware"), surfaced by the troubleshooter; None after success.
+        self.last_connect_error: Optional[str] = None
         self._monitor_interval = float(_setting("atem_poll_seconds", 1.0))
         self._retry_max_seconds = 30.0
         # AUTO transitions: poll ``transition_in_progress`` instead of a fixed sleep.
@@ -276,7 +279,8 @@ class AtemService:
                     f"{self.bridge_url}/connect",
                     json={"atem_ip": ip}
                 )
-                connected = self._json(response).get("ok", False)
+                result = self._json(response)
+                connected = result.get("ok", False)
                 if not connected and atem_ip is None:
                     # The ATEM changed address (DHCP); rescan the subnets and retry once.
                     fresh = await atem_resolver.resolve(force=True)
@@ -286,7 +290,9 @@ class AtemService:
                             f"{self.bridge_url}/connect",
                             json={"atem_ip": ip}
                         )
-                        connected = self._json(response).get("ok", False)
+                        result = self._json(response)
+                        connected = result.get("ok", False)
+                self.last_connect_error = None if connected else str(result.get("error") or "connect failed")
 
             if connected and not self.mock:
                 self._last_ip = ip
@@ -304,6 +310,7 @@ class AtemService:
             return self._connected
         except Exception as e:
             logger.error("ATEM connection error", error=str(e))
+            self.last_connect_error = f"bridge unreachable: {type(e).__name__}: {e}"
             self._set_connected(False, "connect")
             return False
     

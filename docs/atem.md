@@ -193,7 +193,9 @@ The mock ATEM supports it. `/status` also carries per-input `program_tally` /
 `GET /stream/diagnostics` from the bridge every 2 s through
 `AtemService.get_stream_telemetry()`. An older bridge without the endpoint
 raises `AtemFeatureUnsupported`, and the **Livestream** health row asks for a
-bridge rebuild. Backend routes: `GET /atem/stream/diagnostics`,
+bridge rebuild. Backend routes: `GET /atem/troubleshoot` (layered diagnosis
+with next steps, also the assistant's `troubleshoot_atem` tool),
+`GET /atem/stream/diagnostics`,
 `GET /atem/stream/incidents`, `POST /atem/stream/preflight` and the mock-only
 `POST /atem/stream/simulate-fault`. See [livestream-health.md](livestream-health.md).
 
@@ -402,6 +404,12 @@ For Windows production setup, see [deployment-windows.md](deployment-windows.md)
 ## Troubleshooting
 
 ### ATEM Not Found
+
+Start with `GET /atem/troubleshoot`, or ask the assistant to troubleshoot the
+ATEM. It reports whether the bridge is running, the bridge's last connect error,
+whether the ATEM answers ping, and which address was tried. If the ATEM took a
+new DHCP address, confirm the assistant's `request_atem_reconnect` with
+`rescan_address=true`. Manual checks:
 
 1. Check ATEM IP in `.env`
 2. Verify network connectivity: `ping 192.168.30.20`

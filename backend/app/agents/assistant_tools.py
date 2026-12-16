@@ -13,6 +13,12 @@ mutes, pan stay on the console), but the companion mgx-ai-mixer app provides a
 software-DSP layer in the USB MAIN return path: per-channel HPF / EQ / comp /
 trim / reverb / delay, an autonomous feedback guard, and a mix-quality keeper.
 Mixer tools drive that layer; engaging the takeover is confirmation-gated.
+
+ATEM troubleshooting (app.diagnostics): read-only tools check each layer from
+the bridge to the internet, report livestream health and past incidents, and
+probe the network. The two fixes the SDK can perform, reconnecting the bridge's
+switcher session and restarting a stuck stream, are confirmation-gated.
+Power-cycling the ATEM and entering stream keys stay with the operator.
 """
 
 from __future__ import annotations
@@ -87,6 +93,19 @@ async def execute_pending(token: str) -> dict[str, Any]:
             else:
                 atem = get_atem_service_instance()
                 outcome = {"ok": await getattr(atem, permission.value)()}
+        elif action == "atem_restart_stream":
+            policy = get_policy_engine_instance()
+            if not (policy.check_permission(Permission.STOP_STREAM, actor="human")
+                    and policy.check_permission(Permission.START_STREAM, actor="human")):
+                outcome = {"ok": False, "error": "Permission denied"}
+            else:
+                from app.diagnostics.remediation import restart_stream
+
+                outcome = await restart_stream(get_atem_service_instance())
+        elif action == "atem_reconnect":
+            from app.diagnostics.remediation import reconnect_atem
+
+            outcome = await reconnect_atem(get_atem_service_instance(), bool(args.get("rescan_address")))
         elif action == "atem_set_mic_muted":
             state = await get_atem_service_instance().set_mic_muted(args["mic_id"], args["muted"])
             outcome = {"ok": True, "state": state.model_dump(mode="json")}
@@ -192,13 +211,65 @@ async def get_atem_status() -> str:
 
 
 @tool
+async def troubleshoot_atem(check_internet: bool = True) -> str:
+    """Diagnose ATEM problems layer by layer: is the ATEM bridge running, is it connected to
+    the switcher (with the last connect error), does the ATEM answer on the network, does the
+    bridge report stream telemetry, is the live stream healthy and the stream key set, and can
+    this PC reach the router, DNS and streaming server. Returns each check plus ordered next
+    steps. Use this first for any ATEM, switching or livestream problem. Read-only."""
+    from app.diagnostics.atem_troubleshoot import troubleshoot_atem as run
+
+    try:
+        return _ok(await run(get_atem_service_instance(), probe_internet=check_internet))
+    except Exception as e:
+        return _err(str(e))
+
+
+@tool
 def get_livestream_health() -> str:
     """Get livestream health: ATEM stream state, timer, cache %, bitrate, stream key configured,
-    any firing alert rules, and the likely cause with a recommended fix. Read-only."""
+    recent stream status changes, firing alert rules, and the likely cause with a recommended
+    fix. Read-only."""
     from app.diagnostics.monitor import stream_health_monitor
 
     report = stream_health_monitor.report()
-    return _ok({k: report[k] for k in ("level", "telemetry", "rules", "diagnosis", "network", "unsupported")})
+    keys = ("level", "telemetry", "rules", "diagnosis", "network", "unsupported",
+            "recent_status_events", "last_error", "last_poll")
+    return _ok({k: report.get(k) for k in keys})
+
+
+@tool
+def get_stream_incidents(limit: int = 5) -> str:
+    """List recent livestream incidents (newest first) since the backend started: when each
+    began and ended, peak severity, rules seen, diagnosis, network probe results and the last
+    telemetry samples. Use for "what happened to the stream earlier?". Read-only."""
+    from app.diagnostics.monitor import stream_health_monitor
+
+    limit = max(1, min(int(limit), 20))
+    incidents = stream_health_monitor.incident_history()[:limit]
+    for incident in incidents:
+        incident["samples"] = incident["samples"][-10:]
+    return _ok({"incidents": incidents, "count": len(incidents)})
+
+
+@tool
+async def check_network_path() -> str:
+    """Probe the network from this PC now: church router, internet name lookup (DNS), the
+    streaming server configured on the ATEM, and whether the ATEM answers ping. A pass shows the
+    church network works; it does not prove the ATEM itself can reach the internet. Read-only."""
+    from app.diagnostics import network
+    from app.diagnostics.monitor import stream_health_monitor
+
+    telemetry = stream_health_monitor.report().get("telemetry") or {}
+    atem = get_atem_service_instance()
+    try:
+        snapshot = await network.probe_network(
+            ingest_host=telemetry.get("url_host", ""),
+            atem_ip=None if atem.mock else (getattr(atem, "_last_ip", None) or settings.atem_ip),
+        )
+        return _ok(snapshot.as_dict())
+    except Exception as e:
+        return _err(str(e))
 
 
 @tool
@@ -702,6 +773,29 @@ def request_start_streaming() -> str:
 
 
 @tool
+def request_restart_stream() -> str:
+    """Request a stream restart to clear a stuck livestream (stop, wait for the ATEM to go idle,
+    start again; viewers see a short gap). Use when troubleshoot_atem or get_livestream_health
+    shows the stream stalled. High-risk: only registers a pending confirmation; the operator
+    must confirm in the UI."""
+    description = "Restart the live stream (stop, wait for idle, start again; brief gap for viewers)"
+    token = _register_pending("atem_restart_stream", {}, description)
+    return _ok({"pending_confirmation": token, "description": description})
+
+
+@tool
+def request_atem_reconnect(rescan_address: bool = False) -> str:
+    """Request that the ATEM bridge drop and re-open its connection to the switcher. Set
+    rescan_address=true to rediscover the ATEM's IP on the LAN first (it changes after a power
+    cycle on DHCP). Program/preview and the stream are not affected. Only registers a pending
+    confirmation; the operator must confirm in the UI."""
+    description = ("Reconnect the ATEM bridge to the switcher"
+                   + (" after rediscovering its IP address" if rescan_address else ""))
+    token = _register_pending("atem_reconnect", {"rescan_address": bool(rescan_address)}, description)
+    return _ok({"pending_confirmation": token, "description": description})
+
+
+@tool
 def request_stop_streaming() -> str:
     """Request to stop the live stream ("go off air"). High-risk: this only registers a pending confirmation and does NOT stop the stream -- the operator must confirm in the UI first."""
     description = "Stop the live stream (go OFF AIR)"
@@ -768,7 +862,10 @@ QUERY_TOOLS = [
     list_roster,
     get_director_status,
     get_atem_status,
+    troubleshoot_atem,
     get_livestream_health,
+    get_stream_incidents,
+    check_network_path,
     run_stream_preflight,
     get_vision_status,
     list_cameras,
@@ -810,6 +907,8 @@ CONTROL_TOOLS = [
     director_stop,
     request_start_streaming,
     request_stop_streaming,
+    request_restart_stream,
+    request_atem_reconnect,
     request_start_recording,
     request_stop_recording,
     request_mic_mute,

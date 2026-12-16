@@ -100,6 +100,31 @@ the assistant to "run the stream preflight". It checks:
 Off air, it reminds you to start a short test stream and watch the timer
 advance, because only that proves the ATEM's own path to the internet.
 
+## Troubleshooting with the assistant
+
+Ask the assistant things like "the stream isn't working", "why can't we
+switch cameras?" or "what happened to the stream earlier?". It calls:
+
+| Tool | What it does |
+|---|---|
+| `troubleshoot_atem` | Checks each layer in order: bridge process (`/health`), bridge-to-switcher session with the last connect error (e.g. *Incompatible ATEM firmware*), ATEM ping (configured, resolved and last-connected IP), stream telemetry support, stream health and stream key, router/DNS/streaming server from the PC. Returns each check and ordered `next_steps`. Also at `GET /atem/troubleshoot`. |
+| `get_livestream_health` | Current telemetry, firing rules, diagnosis, recent stream status changes |
+| `get_stream_incidents` | Past incidents with timeline, rules, diagnosis and samples |
+| `check_network_path` | Router, DNS, streaming server and ATEM probes, run now |
+| `run_stream_preflight` | The pre-service check |
+| `request_atem_reconnect` | **Needs confirmation.** Drops and re-opens the bridge's switcher session; `rescan_address=true` rediscovers the ATEM's IP first. Program/preview and the stream are unaffected. |
+| `request_restart_stream` | **Needs confirmation.** Stops the stream, waits for the ATEM to report idle (up to 15 s), then starts it again. Viewers see a short gap. Requires both stop- and start-stream permission. |
+
+The next steps are fixed rules in
+[app/diagnostics/atem_troubleshoot.py](../backend/app/diagnostics/atem_troubleshoot.py),
+not LLM output. The assistant does not request a fix unprompted during a
+service. Some steps stay with the operator because the SDK cannot do them, or
+because they involve secrets:
+- power-cycling the ATEM
+- changing its network settings
+- entering the stream key (the assistant never asks for or repeats it)
+- File > Save Startup State in ATEM Software Control
+
 ## Rehearsing an alert (mock ATEM only)
 
 ```
@@ -116,6 +141,7 @@ The endpoint returns 409 when a real ATEM bridge is in use.
 
 | Method | Path | Purpose |
 |---|---|---|
+| GET | `/atem/troubleshoot` | Layered ATEM diagnosis with next steps (`?check_internet=false` skips the internet probes) |
 | GET | `/atem/stream/diagnostics` | Current telemetry, firing rules, diagnosis, last network probe |
 | GET | `/atem/stream/incidents` | Recent incidents with samples (kept in memory since backend start) |
 | POST | `/atem/stream/preflight` | Pre-service check |
