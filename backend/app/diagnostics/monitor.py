@@ -74,6 +74,7 @@ class StreamHealthMonitor:
         self.evaluator = StreamHealthEvaluator(Thresholds.from_settings(settings))
         self._task: Optional[asyncio.Task] = None
         self.level: Optional[str] = None
+        self.level_since: Optional[str] = None
         self.findings: list[Finding] = []
         self.telemetry: Optional[StreamTelemetry] = None
         self.diagnosis: Diagnosis = HEALTHY
@@ -181,6 +182,7 @@ class StreamHealthMonitor:
             "component": "livestream",
             "level": self.level,
             "rules": [f.as_dict() for f in self.findings],
+            "cache_trend": self.evaluator.cache_trend(),
             "diagnosis": self.diagnosis.as_dict(),
             "telemetry": self.telemetry.summary() if self.telemetry else None,
             "network": self.network.as_dict() if self.network else None,
@@ -191,6 +193,7 @@ class StreamHealthMonitor:
         previous, self.level = self.level, level
         if level == previous:
             return
+        self.level_since = _iso() if level is not None else None
         rank = {None: 0, WARNING: 1, CRITICAL: 2}
         if rank[level] > rank[previous]:
             event = EVENT_CRITICAL if level == CRITICAL else EVENT_WARNING
@@ -260,6 +263,8 @@ class StreamHealthMonitor:
             "running": self.running,
             "mock": self.mock,
             "level": self.level or "ok",
+            "level_since": self.level_since,
+            "cache_trend": self.evaluator.cache_trend(),
             "unsupported": self.unsupported,
             "last_error": self.last_error,
             "last_poll": self.last_poll,

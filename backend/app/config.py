@@ -198,6 +198,9 @@ class Settings(BaseSettings):
     stream_cache_warn_seconds: float = 10.0    # ... sustained this long -> warning
     stream_cache_critical: float = 0.80
     stream_cache_critical_seconds: float = 15.0
+    # Early warning when the cache is >= this full and projected to fill soon.
+    stream_cache_eta_min: float = 0.20
+    stream_cache_eta_warn_seconds: float = 120.0
     # On air but the duration/timer has not advanced for this long -> critical.
     stream_stall_seconds: float = 15.0
     # Stuck in "connecting" for this long -> critical.

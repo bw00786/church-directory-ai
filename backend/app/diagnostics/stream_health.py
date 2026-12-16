@@ -17,6 +17,7 @@ Telemetry units follow the ATEM SDK manual: ``cache_used`` 0.0-1.0,
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any, Optional
 
@@ -117,6 +118,10 @@ class Thresholds:
     stall_seconds: float = 15.0
     connecting_seconds: float = 20.0
     telemetry_stale_seconds: float = 10.0
+    # Early warning: cache at least this full and projected to fill within
+    # cache_eta_warn_seconds at its current rate.
+    cache_eta_min: float = 0.20
+    cache_eta_warn_seconds: float = 120.0
 
     @classmethod
     def from_settings(cls, settings: Any) -> "Thresholds":
@@ -151,6 +156,7 @@ class StreamHealthEvaluator:
     ATEM-005  On air but the stream timer has not advanced (stall)        critical
     ATEM-006  SDK reports a streaming error while on air                  warn/crit
     ATEM-007  Stuck "connecting" for connecting_seconds                   critical
+    ATEM-008  Cache rising; projected full within cache_eta_warn_seconds  warning
     ATEM-011  No telemetry from the bridge while on air (stale)           critical
     ========  ==========================================================  ========
     """
@@ -168,6 +174,29 @@ class StreamHealthEvaluator:
         self._last_sample_at: Optional[float] = None
         self._last_state: Optional[str] = None
         self._was_on_air = False
+        self._cache_history: deque[tuple[float, float]] = deque()
+
+    _TREND_WINDOW_SECONDS = 20.0
+    _TREND_MIN_SPAN_SECONDS = 6.0
+    _TREND_MIN_RATE = 0.001  # fraction per second; slower counts as flat
+
+    def cache_trend(self) -> dict:
+        """Cache fill rate over the last ~20 s and the projected time to full.
+
+        ``rate_per_second`` is a fraction per second (0.01 = 1%/s);
+        ``seconds_to_full`` is None unless the cache is rising.
+        """
+        if len(self._cache_history) < 2:
+            return {"rate_per_second": None, "seconds_to_full": None}
+        (t0, c0), (t1, c1) = self._cache_history[0], self._cache_history[-1]
+        span = t1 - t0
+        if span < self._TREND_MIN_SPAN_SECONDS:
+            return {"rate_per_second": None, "seconds_to_full": None}
+        rate = (c1 - c0) / span
+        eta = None
+        if rate >= self._TREND_MIN_RATE and c1 < 1.0:
+            eta = round((1.0 - c1) / rate, 1)
+        return {"rate_per_second": round(rate, 4), "seconds_to_full": eta}
 
     def seconds_since_progress(self, now: float) -> Optional[float]:
         """How long the on-air timer has been still (None when off air)."""
@@ -221,6 +250,9 @@ class StreamHealthEvaluator:
 
         # --- cache -----------------------------------------------------------
         cache = sample.cache_used
+        self._cache_history.append((now, cache))
+        while self._cache_history and now - self._cache_history[0][0] > self._TREND_WINDOW_SECONDS:
+            self._cache_history.popleft()
         self._cache_warn_since = self._since(self._cache_warn_since, now, cache >= t.cache_warn)
         self._cache_critical_since = self._since(self._cache_critical_since, now, cache >= t.cache_critical)
         pct = f"{cache * 100:.0f}%"
@@ -240,6 +272,16 @@ class StreamHealthEvaluator:
                 "ATEM-002", WARNING, "Stream cache building",
                 f"The ATEM streaming cache has been at or above {t.cache_warn * 100:.0f}% "
                 f"for {now - self._cache_warn_since:.0f}s (now {pct}).",
+            ))
+
+        # --- cache filling fast (predictive) ---------------------------------
+        eta = self.cache_trend()["seconds_to_full"]
+        if (cache < 1.0 and cache >= t.cache_eta_min and eta is not None
+                and eta <= t.cache_eta_warn_seconds
+                and not any(f.rule in ("ATEM-003", "ATEM-004") for f in findings)):
+            findings.append(Finding(
+                "ATEM-008", WARNING, "Stream cache filling",
+                f"The ATEM streaming cache is {pct} and rising; at this rate it will be full in about {eta:.0f}s.",
             ))
 
         # --- connecting too long --------------------------------------------
@@ -356,7 +398,7 @@ def diagnose(
         )
 
     stall_rules = {"ATEM-005", "ATEM-007"}
-    cache_only = not (rules & stall_rules) and rules <= {"ATEM-002", "ATEM-003", "ATEM-004", "ATEM-006"}
+    cache_only = not (rules & stall_rules) and rules <= {"ATEM-002", "ATEM-003", "ATEM-004", "ATEM-006", "ATEM-008"}
     if cache_only and seconds_since_progress is not None and seconds_since_progress >= _RECENT_PROGRESS_SECONDS:
         return Diagnosis(
             "STREAM_STALLING",

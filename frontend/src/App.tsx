@@ -27,9 +27,20 @@ import { ServiceReview } from './components/ServiceReview'
 import { SystemStatus } from './components/SystemStatus'
 import { VisionPanel } from './components/VisionPanel'
 import { VoiceAttentionPanel } from './components/VoiceAttentionPanel'
+import { LivestreamAlerts } from './components/LivestreamAlerts'
+import { LivestreamPanel } from './components/LivestreamPanel'
 import { useHealth } from './hooks/useHealth'
+import { LivestreamHealthProvider } from './hooks/useLivestreamHealth'
 
 export function App() {
+  return (
+    <LivestreamHealthProvider>
+      <AppLayout />
+    </LivestreamHealthProvider>
+  )
+}
+
+function AppLayout() {
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: 'background.default' }}>
       <ApiKeyGate />
@@ -49,6 +60,7 @@ export function App() {
           <SystemChip />
         </Toolbar>
       </AppBar>
+      <LivestreamAlerts />
 
       <Container maxWidth="xl" sx={{ py: 3 }}>
         <Stack spacing={3}>
@@ -82,7 +94,10 @@ export function App() {
             }}
           >
             <CueSheet />
-            <AtemPanel />
+            <Stack spacing={3}>
+              <AtemPanel />
+              <LivestreamPanel />
+            </Stack>
             <CameraPanels />
             <SlidesPanel />
           </Box>

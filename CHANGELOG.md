@@ -36,6 +36,19 @@ See [docs/livestream-health.md](docs/livestream-health.md).
 - **New settings:** `STREAM_HEALTH_ENABLED`, `NETWORK_GATEWAY_IP` (set it to
   the church router) and the optional `STREAM_*` thresholds.
 
+### Livestream alerts in the operator UI
+
+- A red banner pinned to the top of the page for critical stream faults. It can
+  be acknowledged but stays until the stream recovers. Amber toasts for
+  warnings, a green toast on recovery, a tab-title prefix, and opt-in desktop
+  notifications when the tab is hidden. No sounds.
+- A **Livestream** panel under the ATEM panel: state, timer, bitrate, cache
+  meter with time-to-full, stream key warning, rules and likely cause,
+  **Troubleshoot ATEM** dialog, and mock-only fault rehearsal buttons.
+- New predictive rule ATEM-008: the cache is rising and projected to fill
+  within 120 s (`STREAM_CACHE_ETA_MIN`, `STREAM_CACHE_ETA_WARN_SECONDS`). The
+  report gains `cache_trend` (rate and `seconds_to_full`) and `level_since`.
+
 ### ATEM troubleshooting tools for the assistant
 
 - `troubleshoot_atem` (also `GET /atem/troubleshoot`) checks each layer: bridge
