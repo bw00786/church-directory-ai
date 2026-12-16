@@ -1,8 +1,10 @@
 # Livestream health monitoring
 
 The livestream health monitor watches the ATEM's RTMP stream and alerts the
-operator, through the headset and the System Status panel, when the stream is
-failing even though the ATEM still shows ON AIR.
+operator when the stream is failing even though the ATEM still shows ON AIR.
+Alerts appear in the operator UI (banner, toasts, tab title, optional desktop
+notifications, Livestream panel) and, if enabled, on the voice headset. The
+UI alerts work for operators who aren't wearing the headset.
 
 ## Why it exists
 
@@ -25,9 +27,11 @@ backend  app/diagnostics/monitor.py   polls every 2 s
          app/diagnostics/stream_health.py   deterministic rules + diagnosis
          app/diagnostics/network.py   router / DNS / ingest / ATEM probes from this PC
                   │
+                  ├── GET /atem/stream/diagnostics (polled every 2 s) → UI banner, toasts,
+                  │       tab title, desktop notifications, Livestream panel
                   ├── event_bus: LIVESTREAM_WARNING / _CRITICAL / _RECOVERED → headset voice
                   ├── GET /health/ready  "livestream" row → System Status panel
-                  └── assistant tools get_livestream_health, run_stream_preflight
+                  └── assistant tools (troubleshoot_atem, get_livestream_health, ...)
 ```
 
 The monitor uses no LLM, so it keeps working when Ollama is slow or down.
@@ -56,12 +60,35 @@ Units come from the ATEM Switchers SDK manual, section 11.3.1.
 | ATEM-005 | On air but the stream timer has not advanced for 15 s | critical |
 | ATEM-006 | SDK streaming error while on air (`invalid_state` is a warning) | critical |
 | ATEM-007 | Stuck "connecting" for 20 s | critical |
+| ATEM-008 | Cache ≥ 20% and rising fast enough to be full within 120 s ("full in ~N s") | warning |
 | ATEM-011 | No telemetry from the bridge for 10 s while on air | critical |
 
 All thresholds are settings (`STREAM_CACHE_WARN`, `STREAM_CACHE_WARN_SECONDS`,
 `STREAM_CACHE_CRITICAL`, `STREAM_CACHE_CRITICAL_SECONDS`, `STREAM_STALL_SECONDS`,
-`STREAM_CONNECTING_SECONDS`, `STREAM_TELEMETRY_STALE_SECONDS`). They are
+`STREAM_CONNECTING_SECONDS`, `STREAM_TELEMETRY_STALE_SECONDS`,
+`STREAM_CACHE_ETA_MIN`, `STREAM_CACHE_ETA_WARN_SECONDS`). They are
 starting points. Tune them against real services.
+
+The time-to-full prediction uses the cache's fill rate over the last 20
+seconds, and needs at least 6 seconds of data. It appears in the report as
+`cache_trend.seconds_to_full`. In the December pattern (about 4% a second) it
+warns at roughly 24% full, about 15 seconds before the cache-building rule
+would.
+
+## Alerts in the operator UI
+
+| What | When | Behaviour |
+|---|---|---|
+| **Red banner** pinned under the page header | Level is critical (cache full, timer stopped, not connecting, telemetry lost) | Shows the fault, likely cause and "Do now" step. **Acknowledge** collapses it to one line, but it stays until the stream recovers. **Details** jumps to the Livestream panel. |
+| **Amber toast** at the top of the page | Level rises to warning, e.g. "Stream cache filling: cache 24%, full in ~19s" | Stays until dismissed or the level changes |
+| **Green toast** | Stream recovered | Hides itself after 6 s |
+| **Tab title** | Warning or critical | Prefixed `⚠ Stream warning ·` or `⛔ STREAM CRITICAL ·`, visible while EasyWorship or another window is on top |
+| **Desktop notification** | Level rises while the browser tab is hidden | Opt-in: turn on **Desktop alerts** in the Livestream panel and allow notifications. Critical alerts stay on screen until clicked. |
+| **Livestream panel** (under the ATEM panel) | Always | State, timer, bitrate, cache meter with time-to-full, stream key warning, firing rules with the likely cause, **Troubleshoot ATEM** (the layered check with next steps), and with the mock ATEM, buttons to rehearse a fault |
+
+The UI never plays a sound. On the production PC, browser audio can reach the
+stream or the PA, which is the same routing risk the voice system guards
+against.
 
 ### Diagnosis
 
@@ -135,7 +162,10 @@ POST /atem/stream/simulate-fault  {"fault": "key_missing"}
 POST /atem/stream/simulate-fault  {"fault": "none"}
 ```
 
-The endpoint returns 409 when a real ATEM bridge is in use.
+The endpoint returns 409 when a real ATEM bridge is in use. With the mock ATEM,
+the Livestream panel has the same faults as buttons: start the stream, press
+**Stall (Dec incident)**, and the toast, then the banner, appear within about
+20 seconds.
 
 ## API
 

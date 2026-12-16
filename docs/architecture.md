@@ -342,7 +342,10 @@ observable.
 fill, on-air timer not advancing, stuck connecting, SDK error, telemetry lost.
 On a critical finding it probes the router, DNS, the streaming server and the
 ATEM from the PC to name a likely cause. It uses no LLM, so it keeps working
-when Ollama is down. See [livestream-health.md](livestream-health.md).
+when Ollama is down. The operator UI polls `GET /atem/stream/diagnostics`
+and shows faults without the headset: a critical banner, warning toasts, a
+tab-title prefix, optional desktop notifications and a Livestream panel. See
+[livestream-health.md](livestream-health.md).
 
 ## Security
 

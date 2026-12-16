@@ -413,3 +413,53 @@ def test_ping_command_per_platform(monkeypatch):
     assert network._ping_command("1.2.3.4", 3)[:3] == ["ping", "-n", "1"]
     monkeypatch.setattr(network.sys, "platform", "darwin")
     assert network._ping_command("1.2.3.4", 3)[-2:] == ["3000", "1.2.3.4"]
+
+
+# ---------------------------------------------------------------------------
+# Predictive cache warning (ATEM-008)
+# ---------------------------------------------------------------------------
+
+def test_cache_filling_fast_warns_before_it_is_full():
+    """December pattern: ~4%/s. The ETA warning should beat ATEM-002 by many seconds."""
+    ev = StreamHealthEvaluator()
+    first = {}
+    for t in range(0, 26):
+        for f in ev.observe(sample(cache_used=min(1.0, 0.04 * t), duration_frames=t * 30), float(t)):
+            first.setdefault(f.rule, t)
+    assert first["ATEM-008"] == 6          # 24% and full in ~19 s
+    assert first["ATEM-008"] < first["ATEM-002"]
+    trend = ev.cache_trend()
+    assert trend["rate_per_second"] == pytest.approx(0.04, abs=0.001)
+
+
+def test_flat_or_slow_cache_does_not_trigger_eta_warning():
+    ev = StreamHealthEvaluator()
+    for t in range(0, 30):
+        assert "ATEM-008" not in rules(ev.observe(sample(cache_used=0.45, duration_frames=t * 30), float(t)))
+    assert ev.cache_trend()["seconds_to_full"] is None
+
+    ev = StreamHealthEvaluator()  # 0.05%/s: full in ~25 min, not an emergency
+    for t in range(0, 30):
+        cache = 0.25 + 0.0005 * t
+        assert "ATEM-008" not in rules(ev.observe(sample(cache_used=cache, duration_frames=t * 30), float(t)))
+
+
+def test_eta_needs_enough_history_and_resets_off_air():
+    ev = StreamHealthEvaluator()
+    ev.observe(sample(cache_used=0.3), 0.0)
+    ev.observe(sample(cache_used=0.5, duration_frames=60), 2.0)
+    assert ev.cache_trend() == {"rate_per_second": None, "seconds_to_full": None}
+    ev.observe(sample(state="idle", is_streaming=False), 3.0)
+    assert ev.cache_trend()["rate_per_second"] is None
+
+
+async def test_report_carries_trend_and_level_since(rig):
+    monitor, atem, clock, published, _ = rig
+    frames = 0
+    for t in range(10):
+        frames += 60
+        await advance(monitor, atem, clock, 2, cache_used=min(1.0, 0.2 + 0.04 * t), duration_frames=frames)
+    report = monitor.report()
+    assert report["cache_trend"]["seconds_to_full"] is not None or report["level"] == "critical"
+    assert report["level_since"] is not None
+    assert "cache_trend" in published[0]["payload"]
