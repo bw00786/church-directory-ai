@@ -53,6 +53,10 @@ church with real hardware? Follow [docs/install-windows.md](docs/install-windows
 .\scripts\start-atem-bridge.ps1
 ```
 
+Build or rebuild the bridge (any Windows 11 PC) with
+`.\scripts\rebuild-atem-bridge.ps1`; add `-Clean -InstallPrereqs` the first
+time on a new PC.
+
 ## Access the System
 
 - **Frontend UI**: http://localhost:5173 (dev server) or http://localhost:8000/app after `npm run build`

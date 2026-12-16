@@ -334,7 +334,18 @@ Voice playback remains disabled by default; this migration enables no voices.
 
 ### Building the native ATEM bridge
 
-The C++ bridge is built separately from a Visual Studio Developer Command Prompt
+The easiest way to build or rebuild the bridge, on any Windows 11 PC, is the
+rebuild script. It finds Visual Studio, checks the ATEM Switchers software
+version, stops the running bridge, builds it, restarts it and verifies its
+endpoints:
+
+```powershell
+.\scripts\rebuild-atem-bridge.ps1                    # rebuild, restart, verify
+.\scripts\rebuild-atem-bridge.ps1 -Clean -InstallPrereqs   # new PC: install tools, build from scratch
+```
+
+Or double-click `scripts\rebuild-atem-bridge.cmd`. To build by hand, use a
+Visual Studio Developer Command Prompt
 (so `midl.exe` is on `PATH`). Dependencies (`cpp-httplib`, `nlohmann/json`) are
 fetched automatically by CMake, and the Blackmagic SDK interface is compiled
 from the vendored `BMDSwitcherAPI.idl` — no separate SDK download is required.
@@ -346,7 +357,8 @@ cmake --build atem-bridge/build --config Release
 ```
 
 See [atem-bridge/README.md](atem-bridge/README.md) for endpoints, environment
-variables, and troubleshooting. Rebuild the bridge after upgrading: livestream
+variables, and troubleshooting. Rebuild the bridge after upgrading (run the
+rebuild script): livestream
 health monitoring needs its `GET /stream/diagnostics` endpoint, and the System
 Status panel reports "rebuild atem-bridge" until it is present.
 

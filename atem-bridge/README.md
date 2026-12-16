@@ -45,7 +45,27 @@ These are fetched automatically by CMake (`FetchContent`) — no manual install:
 
 ## Building
 
-Build from a **Visual Studio Developer Command Prompt** so `midl.exe` and the
+**Recommended:** run `..\scripts\rebuild-atem-bridge.ps1` (or double-click
+`scripts\rebuild-atem-bridge.cmd`) on the Windows 11 PC. It:
+
+- finds Visual Studio 2022+ or Build Tools with the C++ tools and loads its
+  developer environment;
+- checks CMake, Git and the installed ATEM Switchers software version;
+- stops a running bridge, asking first if the ATEM is on air;
+- builds Release, then restarts the bridge and checks `/health`,
+  `/stream/diagnostics` and the ATEM connection.
+
+It writes a transcript to `logs\rebuild-atem-bridge-*.log`.
+
+| Option | Effect |
+|---|---|
+| `-Clean` | Delete `build\` and rebuild from scratch (after a Visual Studio upgrade, or on a CMake cache/generator error) |
+| `-InstallPrereqs` | Install missing VS Build Tools (C++ workload), CMake or Git with winget |
+| `-NoRestart` | Build only |
+| `-Force` | Don't ask before stopping the bridge while on air |
+| `-ExpectedAtemVersion` | ATEM Switchers version the SDK interface matches (default `10.4`; mismatch is a warning) |
+
+To build manually instead, use a **Visual Studio Developer Command Prompt** so `midl.exe` and the
 compiler are on `PATH`:
 
 ```bash
@@ -119,9 +139,11 @@ See [../docs/atem.md](../docs/atem.md) for full API documentation.
 - **No push channel.** State changes are cached and served on poll; the
   backend polls `/status` every `ATEM_POLL_SECONDS` (default 1 s). A
   WebSocket/SSE feed would cut cut-detection latency further.
-- **Not compiled in CI.** The bridge builds only on Windows with the
-  Blackmagic SDK runtime present; changes here are reviewed, not
-  machine-verified, until built on the production PC.
+- **Compiled in CI, not hardware-tested.** CI builds the bridge on a hosted
+  Windows runner with `scripts/rebuild-atem-bridge.ps1 -NoRestart` and checks its
+  HTTP API (`/health`, `/status` capabilities, `/stream/diagnostics`). The
+  runner has no ATEM or ATEM Switchers runtime, so SDK behaviour is still
+  verified only on the production PC.
 
 ## Architecture
 

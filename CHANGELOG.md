@@ -36,6 +36,21 @@ See [docs/livestream-health.md](docs/livestream-health.md).
 - **New settings:** `STREAM_HEALTH_ENABLED`, `NETWORK_GATEWAY_IP` (set it to
   the church router) and the optional `STREAM_*` thresholds.
 
+### ATEM bridge rebuild script
+
+- `scripts/rebuild-atem-bridge.ps1` (and a double-click
+  `rebuild-atem-bridge.cmd`) builds or rebuilds the bridge on any Windows 11
+  PC. It finds Visual Studio and loads its developer environment, checks
+  CMake, Git and the ATEM Switchers version, and stops the running bridge
+  (asking first if on air). It then builds Release, restarts the bridge and
+  verifies `/health`, `/stream/diagnostics` and the ATEM connection.
+  `-InstallPrereqs` installs missing tools with winget; `-Clean` rebuilds from
+  scratch; a transcript goes to `logs/`.
+- CI now builds the bridge on a hosted Windows runner with that script, parses
+  every PowerShell script, and smoke-tests the bridge's HTTP API.
+- Fixed the release workflow's bridge artifact path
+  (`build/bin/Release/atem-bridge.exe`).
+
 ### Livestream alerts in the operator UI
 
 - A red banner pinned to the top of the page for critical stream faults. It can

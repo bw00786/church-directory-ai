@@ -23,7 +23,11 @@ sheet come from `.env` and the per-church profile.
 - For the ATEM bridge: Visual Studio 2022 Build Tools, CMake, and the
   Blackmagic *ATEM Switchers SDK* (see [atem-bridge/README.md](../atem-bridge/README.md)).
   Tagged releases publish a prebuilt `atem-bridge.exe` when a build runner with
-  the SDK is registered; otherwise build once on this PC.
+  the SDK is registered; otherwise build on this PC with
+  `.\scripts\rebuild-atem-bridge.ps1 -Clean -InstallPrereqs`. That installs any
+  missing build tools with winget, builds, starts and verifies the bridge. Run
+  `.\scripts\rebuild-atem-bridge.ps1` again after each code update. Use the
+  same script on every Windows PC that runs the bridge.
 
 ## 3. Install
 

@@ -84,3 +84,49 @@ jobs:
       - run: python -m py_compile backend/easyworship_agent/agent.py
       - run: pip install pytest httpx
       - run: python -m pytest -q -p no:cacheprovider backend/tests/test_security_agent.py
+
+  atem-bridge:
+    name: ATEM bridge (Windows build via rebuild script)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse every PowerShell script
+        shell: pwsh
+        run: |
+          $failed = $false
+          Get-ChildItem scripts -Filter *.ps1 | ForEach-Object {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { $failed = $true; $errors | ForEach-Object { Write-Host "::error file=scripts/$($_.Extent.File | Split-Path -Leaf),line=$($_.Extent.StartLineNumber)::$($_.Message)" } }
+          }
+          if ($failed) { exit 1 }
+      - name: Build with scripts/rebuild-atem-bridge.ps1
+        shell: pwsh
+        run: ./scripts/rebuild-atem-bridge.ps1 -NoRestart
+      - name: Smoke-test the bridge HTTP API
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath atem-bridge/build/bin/Release/atem-bridge.exe -PassThru -WindowStyle Hidden
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 40 -and -not $ok; $i++) {
+              Start-Sleep -Milliseconds 250
+              try { $ok = (Invoke-RestMethod http://127.0.0.1:8090/health).ok } catch { }
+            }
+            if (-not $ok) { throw "bridge did not answer /health" }
+            $diag = Invoke-RestMethod http://127.0.0.1:8090/stream/diagnostics
+            if ($diag.sdk_connected -ne $false -or $null -eq $diag.PSObject.Properties["key_configured"]) { throw "unexpected /stream/diagnostics: $($diag | ConvertTo-Json -Compress)" }
+            $status = Invoke-RestMethod http://127.0.0.1:8090/status
+            if (-not $status.capabilities.stream_telemetry) { throw "/status lacks capabilities.stream_telemetry" }
+            Write-Host "Bridge HTTP API OK"
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: atem-bridge-windows
+          path: |
+            atem-bridge/build/bin/Release/atem-bridge.exe
+            logs/rebuild-atem-bridge-*.log
