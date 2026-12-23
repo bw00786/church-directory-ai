@@ -61,6 +61,8 @@ def _clamp_dir(value) -> int:
 # After the dead-man stop fails, it is tried again this many times (one hold
 # window apart) before the socket stops insisting.
 _DEADMAN_STOP_RETRIES = 3
+# Pause between stop attempts once the socket has closed.
+_CLOSE_STOP_PAUSE_SECONDS = 0.5
 
 
 class _JoystickSession:
@@ -94,12 +96,27 @@ class _JoystickSession:
         await self.websocket.send_json({"type": "timeout_stop", "ok": stopped})
 
     async def close(self) -> None:
+        """The socket is gone, so nothing more will arrive to stop the camera:
+        keep asking until a stop is confirmed or the retries run out."""
         if not self.armed:
             return
+        for attempt in range(_DEADMAN_STOP_RETRIES + 1):
+            if attempt:
+                await asyncio.sleep(_CLOSE_STOP_PAUSE_SECONDS)
+            if await self._stop_quietly():
+                self.armed = False
+                return
+        logger.warning(
+            "Joystick closed and the camera did not confirm a stop; check the camera",
+            camera_id=self.camera_id,
+        )
+
+    async def _stop_quietly(self) -> bool:
         try:
-            await camera_service.stop_camera(self.camera_id)
-        except Exception:
-            pass
+            return bool(await camera_service.stop_camera(self.camera_id))
+        except Exception as e:
+            logger.debug("Stop on joystick close failed", camera_id=self.camera_id, error=type(e).__name__)
+            return False
 
     async def _drive(self, message: dict) -> None:
         pan = _clamp_dir(message.get("pan", 0))

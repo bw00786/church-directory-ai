@@ -517,8 +517,43 @@ async def test_p03_unconfirmed_stop_keeps_the_switch_armed_and_closing_stops_aga
     await session.handle({"action": "stop"})
     assert session.armed is True
 
+    service.stop_camera.return_value = True
     await session.close()
     assert service.stop_camera.await_count == 2
+    assert session.armed is False
+
+
+async def test_p03_closing_keeps_asking_for_a_stop_until_one_is_confirmed(joystick, monkeypatch):
+    """Nothing more arrives on a closed socket, so close is the last chance."""
+    monkeypatch.setattr(joystick_module, "_CLOSE_STOP_PAUSE_SECONDS", 0)
+    session, service, socket = joystick
+    await session.handle({"action": "drive", "pan": 1})
+    service.stop_camera.side_effect = [OSError("link down"), False, True]
+
+    await session.close()
+
+    assert service.stop_camera.await_count == 3
+    assert session.armed is False
+
+
+async def test_p03_closing_gives_up_after_the_retries_and_stays_armed(joystick, monkeypatch):
+    monkeypatch.setattr(joystick_module, "_CLOSE_STOP_PAUSE_SECONDS", 0)
+    session, service, socket = joystick
+    await session.handle({"action": "drive", "pan": 1})
+    service.stop_camera.return_value = False
+
+    await session.close()
+
+    assert service.stop_camera.await_count == joystick_module._DEADMAN_STOP_RETRIES + 1
+    assert session.armed is True
+
+
+async def test_p03_closing_an_idle_session_sends_nothing(joystick):
+    session, service, socket = joystick
+
+    await session.close()
+
+    service.stop_camera.assert_not_awaited()
 
 
 async def test_p03_released_stick_disarms_and_unknown_actions_are_refused(joystick):
