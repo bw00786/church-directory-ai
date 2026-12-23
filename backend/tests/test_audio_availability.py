@@ -29,6 +29,7 @@ from app.events.bus import EventBus
 from app.health import registry
 from app.mixer.service import MixerService
 from app.policy.engine import PolicyEngine
+from app.services import timing
 
 
 def meters(*pairs) -> str:
@@ -90,7 +91,7 @@ async def test_m01_refused_feed_alerts_once_and_backs_off(monkeypatch):
     monkeypatch.setattr(mixer, "event_bus", bus)
     queue = await bus.subscribe()
     monkeypatch.setattr(websockets, "connect", lambda url: RefusingFeed())
-    monkeypatch.setattr(mixer.random, "random", lambda: 0.0)  # no jitter: exact delays
+    monkeypatch.setattr(timing.random, "random", lambda: 0.0)  # no jitter: exact delays
     waits: list[float] = []
 
     async def sleep(seconds):
@@ -120,7 +121,7 @@ async def test_m01_redial_delay_is_jittered(monkeypatch):
 
     monkeypatch.setattr(mixer.event_bus, "publish", lambda message: None)
     monkeypatch.setattr(websockets, "connect", lambda url: RefusingFeed())
-    monkeypatch.setattr(mixer.random, "random", lambda: 1.0)
+    monkeypatch.setattr(timing.random, "random", lambda: 1.0)
     sleep = AsyncMock(side_effect=asyncio.CancelledError)
     monkeypatch.setattr(mixer.asyncio, "sleep", sleep)
     with pytest.raises(asyncio.CancelledError):

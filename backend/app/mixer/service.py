@@ -31,7 +31,6 @@ redialled with a growing, jittered delay, and one warning and one
 import asyncio
 import contextlib
 import json
-import random
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
@@ -39,6 +38,7 @@ from urllib.parse import urlsplit, urlunsplit
 from app.config import settings
 from app.events.bus import event_bus
 from app.logging_config import get_logger
+from app.services.timing import age, jittered, remaining
 
 logger = get_logger(__name__)
 
@@ -259,16 +259,15 @@ class MixerService:
     def status(self) -> dict:
         now = time.monotonic()
         newest = self._newest_sample_at()
-        retry_at = self._next_retry_at
         return {
             "mock": self.mock,
             "connected": self._connected,
             "stale": self.stale,
             "stale_seconds": self.stale_seconds,
             "availability": self.availability(),
-            "last_meter_age": None if newest is None else round(now - newest, 3),
+            "last_meter_age": age(now, newest, 3),
             "reconnect_attempts": self._reconnect_attempts,
-            "next_retry_in": None if retry_at is None else round(max(0.0, retry_at - now), 1),
+            "next_retry_in": remaining(now, self._next_retry_at),
             "malformed_frames": self._malformed_frames,
             "channels": {
                 ch: {
@@ -312,8 +311,7 @@ class MixerService:
             error = await self._read_feed(websockets)
             if self._feed_lost(error):
                 delay = RECONNECT_INITIAL_SECONDS  # it had been delivering meters: start over
-            # Jitter for pacing only; nothing secret depends on it.
-            wait = delay * (1.0 + random.random() * RECONNECT_JITTER)  # nosec B311
+            wait = jittered(delay, RECONNECT_JITTER)
             self._next_retry_at = time.monotonic() + wait
             await asyncio.sleep(wait)
             self._next_retry_at = None

@@ -19,9 +19,8 @@ from app.api import easyworship as easyworship_api
 from app.api.setup import ALLOWED_ENV_KEYS
 from app.config import settings
 from app.director.action_engine import _slide_detail
-from app.director.engine import _slide_outcome
 from app.easyworship.remote_protocol import EWServer, RemoteProtocolDriver, _Advertised, _same_host
-from app.easyworship.service import EasyWorshipService
+from app.easyworship.service import EasyWorshipService, outcome_word
 from app.health import registry
 
 ELSEWHERE = "192.0.2.9"
@@ -639,14 +638,14 @@ def test_the_ai_director_does_not_count_an_unsent_slide_as_executed(outcome, wor
 
     assert detail == f"easyworship next_slide ({words})"
     assert detail.executed is executed
-    assert _slide_outcome(False, service) == words
+    assert outcome_word(False, service) == words
 
 
 def test_slide_details_for_a_done_command_and_for_a_service_without_outcomes():
     assert _slide_detail("next_item", True, object()) == "easyworship next_item (ok)"
     assert _slide_detail("next_item", False, object()) == "easyworship next_item (failed)"
-    assert _slide_outcome(True, object()) == "ok"
-    assert _slide_outcome(False, object()) == "failed"
+    assert outcome_word(True, object()) == "ok"
+    assert outcome_word(False, object()) == "failed"
 
 
 async def test_the_readiness_row_holds_no_address_or_name(mdns, monkeypatch):
@@ -682,11 +681,21 @@ async def test_the_first_position_report_is_not_taken_for_a_confirmation():
 
 def test_the_public_camera_row_holds_no_address():
     row = registry._camera_component(
-        [{"camera_id": 1, "name": "Front", "host": "192.0.2.31", "connected": True, "reachable": True}]
+        [
+            {
+                "camera_id": 1,
+                "name": "Front",
+                "host": "192.0.2.31",
+                "connected": True,
+                "reachable": True,
+            }
+        ]
     )
 
     assert row["status"] == "ok"
-    assert row["cameras"] == [{"camera_id": 1, "name": "Front", "connected": True, "reachable": True}]
+    assert row["cameras"] == [
+        {"camera_id": 1, "name": "Front", "connected": True, "reachable": True}
+    ]
 
 
 def test_a_failing_readiness_probe_does_not_publish_its_error_text():

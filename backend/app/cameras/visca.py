@@ -46,6 +46,7 @@ from typing import Awaitable, Callable, Deque, Optional, Tuple
 
 from app.config import settings
 from app.logging_config import get_logger
+from app.services.timing import age
 
 logger = get_logger(__name__)
 
@@ -227,10 +228,6 @@ def _first_set(*values):
         if value is not None:
             return value
     return None
-
-
-def _age(now: float, stamp: Optional[float]) -> Optional[float]:
-    return None if stamp is None else round(now - stamp, 1)
 
 
 class _Preempted(asyncio.TimeoutError):
@@ -1023,11 +1020,11 @@ class ViscaOverIPClient:
             "connect_attempts": self.connect_attempts,
             "consecutive_timeouts": self._consecutive_timeouts,
             "last_error": self.last_error,
-            "last_error_age": _age(now, self.last_error_at),
-            "last_ok_age": _age(now, self.last_ok_at),
-            "last_inquiry_age": _age(now, self.last_reply_at["inquiry"]),
-            "last_ack_age": _age(now, self.last_reply_at["ack"]),
-            "last_completion_age": _age(now, self.last_reply_at["completion"]),
+            "last_error_age": age(now, self.last_error_at),
+            "last_ok_age": age(now, self.last_ok_at),
+            "last_inquiry_age": age(now, self.last_reply_at["inquiry"]),
+            "last_ack_age": age(now, self.last_reply_at["ack"]),
+            "last_completion_age": age(now, self.last_reply_at["completion"]),
             "last_outcome": self.last_outcome.value if self.last_outcome else None,
             "commands_ok": self.commands_ok,
             "commands_failed": self.commands_failed,

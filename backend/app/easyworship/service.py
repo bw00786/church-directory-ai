@@ -474,6 +474,21 @@ class EasyWorshipService:
         return info() if callable(info) else None
 
 
+def outcome_word(ok: bool, service) -> str:
+    """``ok``, or what became of the slide command that was not done:
+    ``not sent`` (safe to repeat), ``uncertain`` / ``suppressed`` / ``failed``
+    (look at the screen first). ``service`` is the EasyWorship service, or a
+    stand-in without outcomes, for which every failure is ``failed``."""
+    if ok:
+        return "ok"
+    last = getattr(service, "last_result", None)
+    outcome = ((last() if callable(last) else None) or {}).get("outcome")
+    if not isinstance(outcome, str) or outcome in _DONE:
+        # e.g. the move was confirmed and then undone (rolled into the next item)
+        return "failed"
+    return outcome.replace("_", " ")
+
+
 def _moved_item(now: Optional[int], before: Optional[int], step: int) -> bool:
     """Did the live item move in the direction of ``step``?"""
     if now is None or before is None:

@@ -30,7 +30,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import random
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -39,6 +38,7 @@ from typing import Callable, Optional, Union
 
 from app.config import settings
 from app.logging_config import get_logger
+from app.services.timing import age, jittered, remaining
 
 from .driver import EasyWorshipDriver
 
@@ -527,8 +527,7 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         self._retry_attempts += 1
         slow = now - self._retry_started_at > _FAST_PHASE_SECONDS
         delay = self._slow_retry_seconds if slow else self._backoff[idx]
-        # Timing only, not a secret.
-        return delay * (1.0 + random.random() * _RETRY_JITTER)  # nosec B311
+        return jittered(delay, _RETRY_JITTER)
 
     async def _open_once(self) -> bool:
         try:
@@ -811,7 +810,7 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             "discovery": {
                 "enabled": self._discovery_seconds > 0,
                 "result": self._discovery,
-                "age_seconds": _age(now, self._discovered_at),
+                "age_seconds": age(now, self._discovered_at),
                 "servers": [asdict(server) for server in self._servers_seen],
             },
             "service_answering": self.state.connected,
@@ -820,7 +819,7 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             "last_error": self.last_error,
             "reconnect_count": self.reconnect_count,
             "retry_attempts": self._retry_attempts,
-            "next_retry_in": None if self.state.connected else _until(now, self._next_retry_at),
+            "next_retry_in": None if self.state.connected else remaining(now, self._next_retry_at),
         }
 
     def ensure_supervised(self) -> None:
@@ -912,11 +911,3 @@ def _decode_line(raw: bytes) -> Optional[dict]:
         logger.warning("EasyWorship remote sent non-JSON line", line=line[:120])
         return None
     return message if isinstance(message, dict) else None
-
-
-def _age(now: float, then: Optional[float]) -> Optional[float]:
-    return None if then is None else round(now - then, 1)
-
-
-def _until(now: float, then: Optional[float]) -> Optional[float]:
-    return None if then is None else round(max(0.0, then - now), 1)

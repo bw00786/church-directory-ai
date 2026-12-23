@@ -4,7 +4,6 @@ import asyncio
 from collections import deque
 import contextlib
 from datetime import datetime
-import random
 from typing import Optional
 
 import httpx
@@ -12,6 +11,7 @@ import httpx
 from app.config import settings
 from app.events.bus import event_bus
 from app.logging_config import get_logger
+from app.services.timing import age, jittered, remaining
 
 from .resolver import atem_resolver
 from .models import AtemStateModel, AtemInputModel, AtemAudioChannelModel
@@ -261,7 +261,7 @@ class AtemService:
                 self._next_retry_at = None
             else:
                 # Stretch each wait a little so retries do not fall into step.
-                delay = retry_seconds * (1.0 + random.random() * _RETRY_JITTER)  # nosec B311
+                delay = jittered(retry_seconds, _RETRY_JITTER)
                 retry_seconds = min(retry_seconds * 2, self._retry_max_seconds)
                 self._next_retry_at = asyncio.get_running_loop().time() + delay
             await asyncio.sleep(delay)
@@ -525,7 +525,6 @@ class AtemService:
         Holds LAN addresses: do not copy it into the public readiness rows.
         """
         now = asyncio.get_running_loop().time()
-        retry_at = self._next_retry_at
         return {
             "session_state": self.session_state(),
             "connected": self._connected,
@@ -537,10 +536,10 @@ class AtemService:
             "last_error": self.last_connect_error,
             # Seconds since program/preview/tally were last read from a
             # connected switcher; None if they never were.
-            "state_age_seconds": None if self._state_at is None else round(now - self._state_at, 1),
+            "state_age_seconds": age(now, self._state_at),
             "state_fresh": self._connected and self._state_at is not None,
             "connect_attempts": self._connect_attempts,
-            "next_retry_in": None if retry_at is None else round(max(0.0, retry_at - now), 1),
+            "next_retry_in": remaining(now, self._next_retry_at),
             "resolver": atem_resolver.describe(),
         }
 

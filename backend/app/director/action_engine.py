@@ -75,6 +75,14 @@ def _seconds_since(value, *, now_mono: float, now_wall: float) -> Optional[float
     return max(0.0, reference - number)
 
 
+# AI slide moves: the EasyWorship service method, and the word used in the detail.
+_SLIDE_MOVES = {
+    DirectorActionType.EASYWORSHIP_NEXT: ("next_item", "next_item"),
+    DirectorActionType.EASYWORSHIP_PREVIOUS: ("previous_item", "prev_item"),
+    DirectorActionType.EASYWORSHIP_NEXT_SLIDE: ("next_slide_in_item", "next_slide"),
+}
+
+
 class _Detail(str):
     """What a dispatched action came to. ``executed`` is False when nothing
     was sent, so the caller does not record an effect that never happened."""
@@ -88,16 +96,13 @@ def _slide_detail(what: str, ok: bool, service) -> str:
     "uncertain" still counts as executed: EasyWorship may have acted on it,
     so it must not be proposed again as though it had not.
     """
-    if ok:
-        return f"easyworship {what} (ok)"
-    last = getattr(service, "last_result", None)
-    result = (last() if callable(last) else None) or {}
-    outcome = result.get("outcome")
-    if not isinstance(outcome, str) or outcome in ("confirmed", "sent"):
-        outcome = "failed"
-    detail = _Detail(f"easyworship {what} ({outcome.replace('_', ' ')})")
-    detail.executed = outcome not in ("not_sent", "suppressed")
+    from app.easyworship.service import outcome_word
+
+    word = outcome_word(ok, service)
+    detail = _Detail(f"easyworship {what} ({word})")
+    detail.executed = word not in ("not sent", "suppressed")
     return detail
+
 
 class ActionEngine:
     """Validates, paces and dispatches DirectorActions to the real services."""
@@ -318,100 +323,121 @@ class ActionEngine:
         return ActionResult(action=action, approved=True, executed=executed, detail=str(detail))
 
     async def _dispatch(self, action: DirectorAction) -> str:
-        from app.cameras.service import camera_service
-        from app.easyworship.service import easyworship_service
+        handler = self._HANDLERS.get(action.type)
+        if handler is None:
+            return "unhandled action type"
+        return await handler(self, action)
 
+    async def _do_transition(self, action: DirectorAction) -> str:
         atem = get_atem_service_instance()
-
+        blocked = await self._blocked_preview(atem, action)
+        if blocked:
+            return blocked
         if action.type == DirectorActionType.ATEM_CUT:
-            blocked = await self._blocked_preview(atem, action)
-            if blocked:
-                return blocked
             await atem.cut()
             return "cut"
-        if action.type == DirectorActionType.ATEM_AUTO:
-            blocked = await self._blocked_preview(atem, action)
-            if blocked:
-                return blocked
-            await atem.auto()
-            return "auto"
-        if action.type == DirectorActionType.ATEM_SET_PROGRAM:
-            input_id = action.parameters.get("atem_input")
-            if input_id is None:
-                return "no atem_input given"
-            await atem.set_program(int(input_id))
-            service_context.current_atem_program = int(input_id)
-            return f"program -> {input_id}"
-        if action.type == DirectorActionType.ATEM_SET_PREVIEW:
-            input_id = action.parameters.get("atem_input")
-            if input_id is None:
-                return "no atem_input given"
-            await atem.set_preview(int(input_id))
-            return f"preview -> {input_id}"
-        if action.type == DirectorActionType.PTZ_SELECT_ROLE:
-            role = action.target
-            if not role:
-                return "no role given"
-            self._note_camera_command(camera_service)
-            ok = await camera_service.move_to_role(role)
-            if ok:
-                service_context.current_camera_role = role
-                self._schedule_ptz_verify(role, self._camera_for_role(role))
-            return f"camera -> {role} ({'ok' if ok else 'failed'})"
-        if action.type == DirectorActionType.PTZ_PRESET:
-            camera_id = action.parameters.get("camera_id")
-            preset_id = action.parameters.get("preset_id")
-            if camera_id is None or preset_id is None:
-                return "no camera_id/preset_id given"
-            self._note_camera_command(camera_service, int(camera_id), int(preset_id))
-            ok = await camera_service.move_to_preset(int(camera_id), int(preset_id))
-            if ok:
-                role = self._role_for_preset(int(camera_id), int(preset_id))
-                if role:
-                    self._schedule_ptz_verify(role, int(camera_id))
-            return f"preset {preset_id} on camera {camera_id} ({'ok' if ok else 'failed'})"
-        if action.type == DirectorActionType.EASYWORSHIP_NEXT:
-            ok = await easyworship_service.next_item()
-            return _slide_detail("next_item", ok, easyworship_service)
-        if action.type == DirectorActionType.EASYWORSHIP_PREVIOUS:
-            ok = await easyworship_service.previous_item()
-            return _slide_detail("prev_item", ok, easyworship_service)
-        if action.type == DirectorActionType.EASYWORSHIP_NEXT_SLIDE:
-            ok = await easyworship_service.next_slide_in_item()
-            return _slide_detail("next_slide", ok, easyworship_service)
-        if action.type == DirectorActionType.EASYWORSHIP_SELECT:
-            label = action.target
-            if not label:
-                return "no item label given"
-            ok = await easyworship_service.select_item(label)
-            if ok:
-                service_context.current_easyworship_item = label
-            return _slide_detail(f"-> {label}", ok, easyworship_service)
-        if action.type == DirectorActionType.SERVICE_STATE_CHANGE:
-            from app.domain.service_state import ServiceState
+        await atem.auto()
+        return "auto"
 
-            new_state = action.target
-            if new_state:
-                try:
-                    service_context.set_state(ServiceState(new_state))
-                    return f"service_state -> {new_state}"
-                except ValueError:
-                    return f"unknown service state '{new_state}'"
+    async def _do_set_program(self, action: DirectorAction) -> str:
+        input_id = action.parameters.get("atem_input")
+        if input_id is None:
+            return "no atem_input given"
+        await get_atem_service_instance().set_program(int(input_id))
+        service_context.current_atem_program = int(input_id)
+        return f"program -> {input_id}"
+
+    async def _do_set_preview(self, action: DirectorAction) -> str:
+        input_id = action.parameters.get("atem_input")
+        if input_id is None:
+            return "no atem_input given"
+        await get_atem_service_instance().set_preview(int(input_id))
+        return f"preview -> {input_id}"
+
+    async def _do_select_role(self, action: DirectorAction) -> str:
+        from app.cameras.service import camera_service
+
+        role = action.target
+        if not role:
+            return "no role given"
+        self._note_camera_command(camera_service)
+        ok = await camera_service.move_to_role(role)
+        if ok:
+            service_context.current_camera_role = role
+            self._schedule_ptz_verify(role, self._camera_for_role(role))
+        return f"camera -> {role} ({'ok' if ok else 'failed'})"
+
+    async def _do_preset(self, action: DirectorAction) -> str:
+        from app.cameras.service import camera_service
+
+        camera_id = action.parameters.get("camera_id")
+        preset_id = action.parameters.get("preset_id")
+        if camera_id is None or preset_id is None:
+            return "no camera_id/preset_id given"
+        self._note_camera_command(camera_service, int(camera_id), int(preset_id))
+        ok = await camera_service.move_to_preset(int(camera_id), int(preset_id))
+        role = self._role_for_preset(int(camera_id), int(preset_id)) if ok else None
+        if role:
+            self._schedule_ptz_verify(role, int(camera_id))
+        return f"preset {preset_id} on camera {camera_id} ({'ok' if ok else 'failed'})"
+
+    async def _do_slide_move(self, action: DirectorAction) -> str:
+        from app.easyworship.service import easyworship_service
+
+        method, label = _SLIDE_MOVES[action.type]
+        ok = await getattr(easyworship_service, method)()
+        return _slide_detail(label, ok, easyworship_service)
+
+    async def _do_select_item(self, action: DirectorAction) -> str:
+        from app.easyworship.service import easyworship_service
+
+        label = action.target
+        if not label:
+            return "no item label given"
+        ok = await easyworship_service.select_item(label)
+        if ok:
+            service_context.current_easyworship_item = label
+        return _slide_detail(f"-> {label}", ok, easyworship_service)
+
+    async def _do_state_change(self, action: DirectorAction) -> str:
+        from app.domain.service_state import ServiceState
+
+        new_state = action.target
+        if not new_state:
             return "no service state given"
-        if action.type == DirectorActionType.CUE_ADVANCE:
-            from app.director.engine import service_director
+        try:
+            service_context.set_state(ServiceState(new_state))
+        except ValueError:
+            return f"unknown service state '{new_state}'"
+        return f"service_state -> {new_state}"
 
-            result = await service_director.request_advance(
-                source=str(action.parameters.get("source") or "ai_director"),
-                reason=action.reason or "AI decision",
-                confidence=float(action.confidence),
-                cue_id=action.parameters.get("cue_id"),
-            )
-            if result.get("accepted"):
-                return "cue advance (advanced)"
-            return f"cue advance ({result.get('reason', 'suggested to operator')})"
+    async def _do_cue_advance(self, action: DirectorAction) -> str:
+        from app.director.engine import service_director
 
-        return "unhandled action type"
+        result = await service_director.request_advance(
+            source=str(action.parameters.get("source") or "ai_director"),
+            reason=action.reason or "AI decision",
+            confidence=float(action.confidence),
+            cue_id=action.parameters.get("cue_id"),
+        )
+        if result.get("accepted"):
+            return "cue advance (advanced)"
+        return f"cue advance ({result.get('reason', 'suggested to operator')})"
+
+    _HANDLERS = {
+        DirectorActionType.ATEM_CUT: _do_transition,
+        DirectorActionType.ATEM_AUTO: _do_transition,
+        DirectorActionType.ATEM_SET_PROGRAM: _do_set_program,
+        DirectorActionType.ATEM_SET_PREVIEW: _do_set_preview,
+        DirectorActionType.PTZ_SELECT_ROLE: _do_select_role,
+        DirectorActionType.PTZ_PRESET: _do_preset,
+        DirectorActionType.EASYWORSHIP_NEXT: _do_slide_move,
+        DirectorActionType.EASYWORSHIP_PREVIOUS: _do_slide_move,
+        DirectorActionType.EASYWORSHIP_NEXT_SLIDE: _do_slide_move,
+        DirectorActionType.EASYWORSHIP_SELECT: _do_select_item,
+        DirectorActionType.SERVICE_STATE_CHANGE: _do_state_change,
+        DirectorActionType.CUE_ADVANCE: _do_cue_advance,
+    }
 
     @staticmethod
     def _note_camera_command(camera_service, camera_id=None, preset_id=None) -> None:
