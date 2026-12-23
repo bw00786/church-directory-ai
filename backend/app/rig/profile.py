@@ -112,8 +112,11 @@ class CameraSpec(_Strict):
     password: Optional[str] = None  # literal or "${ENV_VAR}"
     visca_port: int = Field(1240, ge=1, le=65535)
     visca_udp: bool = False
+    # UDP only. "sony": 8-byte sequence-numbered header. "raw": bare VISCA.
+    visca_framing: Literal["sony", "raw"] = "sony"
     atem_input: int = Field(ge=1)
     snapshot_url: Optional[str] = None
+    # Login scheme of the camera's web server: snapshots and the control CGI.
     snapshot_auth: Literal["digest", "basic", "none"] = "digest"
     rtsp_url: Optional[str] = None
     rtsp_username: Optional[str] = None
@@ -532,6 +535,8 @@ class RigProfile(_Strict):
                     password=settings.camera_1_password,
                     visca_port=settings.camera_1_visca_port,
                     visca_udp=settings.camera_1_visca_udp,
+                    visca_framing=settings.camera_1_visca_framing,
+                    snapshot_auth=settings.camera_1_http_auth,
                     atem_input=cam1,
                 )
             ],

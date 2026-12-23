@@ -163,14 +163,37 @@ def test_test_database_uses_health_probe(monkeypatch):
     assert body == {"component": "database", "ok": False, "detail": "unreachable: OperationalError"}
 
 
-def test_test_camera_reports_unreachable_host(monkeypatch):
-    async def unreachable(host, port, timeout):
-        return False, f"{host}:{port} unreachable (ConnectionRefusedError)"
+def _camera_answers(monkeypatch, answer: bool) -> list:
+    """Stand in for the read-only VISCA inquiry; nothing is dialled."""
+    asked = []
 
-    monkeypatch.setattr(setup_api, "_tcp_reachable", unreachable)
-    _override(monkeypatch, setup_probe_timeout_seconds=1.0)
+    async def visca_answers(host, port, use_udp):
+        asked.append((host, port, use_udp))
+        return answer
+
+    monkeypatch.setattr(setup_api, "_visca_answers", visca_answers)
+    return asked
+
+
+def test_test_camera_reports_unreachable_host(monkeypatch):
+    asked = _camera_answers(monkeypatch, False)
+    _override(monkeypatch, setup_probe_timeout_seconds=1.0, camera_1_visca_udp=False)
     body = _client().post("/api/setup/test/camera", json={"host": "10.0.0.9", "port": 1240}).json()
     assert body["ok"] is False and "10.0.0.9:1240" in body["detail"]
+    assert "did not answer" in body["detail"]
+    assert asked == [("10.0.0.9", 1240, False)]
+
+
+def test_test_camera_over_udp_asks_the_camera_instead_of_giving_up(monkeypatch):
+    """It used to say "VISCA over UDP cannot be probed" and test the web port."""
+    asked = _camera_answers(monkeypatch, True)
+    _override(monkeypatch, camera_1_visca_port=1259)
+    body = _client().post(
+        "/api/setup/test/camera", json={"host": "10.0.0.9", "port": 80, "visca_udp": True}
+    ).json()
+    assert body["ok"] is True
+    assert body["detail"] == "VISCA over UDP 10.0.0.9:1259 answered a read-only position inquiry"
+    assert asked == [("10.0.0.9", 1259, True)], "the HTTP port in the form is not the VISCA port"
 
 
 def test_test_ollama_reports_missing_model(monkeypatch):

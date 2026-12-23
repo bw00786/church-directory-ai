@@ -8,123 +8,22 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
-import pytest
 
+from _visca_fakes import (
+    ACK,
+    COMPLETION,
+    FakeCamera,
+    make_client,
+    make_driver,
+    make_udp_client,
+    udp_reply,
+    until,
+)
 from app.cameras import ptz as ptz_module
 from app.cameras import visca as visca_module
 from app.cameras.ptz import PTZOpticsDriver
 from app.cameras.visca import ViscaOverIPClient
 from app.config import settings
-
-ACK = bytes([0x90, 0x41, 0xFF])
-COMPLETION = bytes([0x90, 0x51, 0xFF])
-ERROR_NOT_EXECUTABLE = bytes([0x90, 0x60, 0x41, 0xFF])
-
-
-class FakeCamera:
-    """Scripted VISCA camera behind an asyncio.StreamReader + fake StreamWriter.
-
-    ``mode`` selects the reply: ``normal`` (ACK then completion after
-    ``completion_delay``), ``silent`` (never answers), ``error`` (VISCA error).
-    """
-
-    def __init__(self):
-        self.reader = asyncio.StreamReader()
-        self.sent: list[bytes] = []
-        self.mode = "normal"
-        self.completion_delay = 0.0
-        self.pan_tilt = (0x0120, 0xFF80)  # pan +288 units, tilt -128 units
-        self.closed = False
-        self.eof = False
-        self._tasks: set[asyncio.Task] = set()
-
-    # -- StreamWriter interface ---------------------------------------------
-    def write(self, data: bytes) -> None:
-        self.sent.append(bytes(data))
-        task = asyncio.get_running_loop().create_task(self._reply(bytes(data)))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
-
-    async def drain(self) -> None:
-        pass
-
-    def close(self) -> None:
-        self.closed = True
-
-    async def wait_closed(self) -> None:
-        pass
-
-    def drop(self) -> None:
-        """Simulate the camera closing the socket (EOF)."""
-        self.eof = True
-        self.reader.feed_eof()
-
-    def is_closing(self) -> bool:
-        return self.closed
-
-    # -- camera behaviour ---------------------------------------------------
-    async def _reply(self, payload: bytes) -> None:
-        if self.mode == "silent" or self.eof:
-            return
-        if self.mode == "error":
-            self.reader.feed_data(ERROR_NOT_EXECUTABLE)
-            return
-        if payload[1] == 0x09:  # inquiry
-            if payload[2:4] == b"\x06\x12":
-                pan, tilt = self.pan_tilt
-                data = visca_module._split_nibbles_16(pan) + visca_module._split_nibbles_16(tilt)
-            else:
-                data = visca_module._split_nibbles_16(0x2000)
-            self.reader.feed_data(bytes([0x90, 0x50]) + data + b"\xff")
-            return
-        self.reader.feed_data(ACK)
-        if self.completion_delay:
-            await asyncio.sleep(self.completion_delay)
-        if not self.eof:
-            self.reader.feed_data(COMPLETION)
-
-    def commands(self) -> list[bytes]:
-        """Command bodies sent so far (address and terminator stripped)."""
-        return [p[1:-1] for p in self.sent]
-
-
-def make_client(camera: FakeCamera, outcomes=None, **kwargs) -> ViscaOverIPClient:
-    """Client wired to ``camera``. ``outcomes`` scripts connect attempts
-    (True = succeed, False = fail); afterwards attempts fail."""
-    options = dict(ack_timeout=0.05, completion_timeout=0.2, reconnect_initial=0.01, reconnect_max=0.04)
-    options.update(kwargs)
-    client = ViscaOverIPClient("camera.test", 1240, **options)
-    script = iter(outcomes if outcomes is not None else [True])
-    client.connect_log: list = []  # type: ignore[attr-defined]
-
-    async def open_connection(host, port):
-        ok = next(script, False)
-        client.connect_log.append((ok, client._backoff))  # type: ignore[attr-defined]
-        if not ok:
-            raise ConnectionRefusedError("camera offline")
-        return camera.reader, camera
-
-    client._open_connection = open_connection
-    return client
-
-
-def make_driver(client: ViscaOverIPClient) -> tuple[PTZOpticsDriver, AsyncMock]:
-    driver = PTZOpticsDriver()
-    driver._host = "camera.test"
-    driver._client = object()  # non-None: CGI path is "available"
-    driver._visca = client
-    driver._connected = True
-    cgi = AsyncMock(return_value=True)
-    driver._cgi = cgi  # type: ignore[method-assign]
-    return driver, cgi
-
-
-async def until(predicate, timeout=2.0):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "condition not met in time"
-        await asyncio.sleep(0.005)
-
 
 # -- disconnect detection -> CGI fallback -------------------------------------
 
@@ -133,6 +32,7 @@ async def test_eof_marks_disconnected_and_joystick_falls_back_to_cgi():
     client = make_client(camera, outcomes=[True])  # reconnects keep failing
     assert await client.connect()
     assert client.connected
+    assert await client.verify()
 
     driver, cgi = make_driver(client)
     assert await driver.drive(1, 0) is True  # VISCA path while healthy
@@ -195,7 +95,7 @@ async def test_reconnect_backoff_doubles_bounded_and_resets():
     assert await client.pan_tilt_drive(1, 0) is False
     assert not client.connected and client.reconnecting
 
-    await until(lambda: client.connected)
+    await until(lambda: client.ready)  # reopened and answered a read-only inquiry
     attempts = client.connect_log  # type: ignore[attr-defined]
     assert [ok for ok, _ in attempts] == [True, False, False, True]
     # Backoff in force at each retry: 0.01 -> 0.02 -> 0.04 (capped at reconnect_max)
@@ -237,7 +137,7 @@ async def test_visca_ready_kicks_reconnect_when_initial_connect_failed():
     driver, cgi = make_driver(client)
     assert driver._visca_ready() is False
     assert client.reconnecting is True
-    await until(lambda: client.connected)
+    await until(lambda: client.ready)
     assert driver._visca_ready() is True
     await client.close()
 
@@ -310,37 +210,6 @@ async def test_http_response_without_camera_auth_is_reachable_but_unverified():
 
 
 # -- UDP sequence matching ----------------------------------------------------
-
-class FakeDatagramTransport:
-    def __init__(self, queue: asyncio.Queue, script):
-        self.queue = queue
-        self.script = script  # callable(seq, payload) -> list[bytes] datagrams to deliver
-        self.sent: list[bytes] = []
-
-    def sendto(self, data: bytes, addr=None) -> None:
-        self.sent.append(bytes(data))
-        seq = int.from_bytes(data[4:8], "big")
-        for datagram in self.script(seq, data[8:]):
-            self.queue.put_nowait(datagram)
-
-    def close(self) -> None:
-        pass
-
-
-def udp_reply(seq: int, payload: bytes, ptype: bytes = b"\x01\x11") -> bytes:
-    return ptype + len(payload).to_bytes(2, "big") + seq.to_bytes(4, "big") + payload
-
-
-def make_udp_client(script) -> tuple[ViscaOverIPClient, FakeDatagramTransport]:
-    client = ViscaOverIPClient("camera.test", 52381, use_udp=True, ack_timeout=0.05, completion_timeout=0.2)
-    queue: asyncio.Queue = asyncio.Queue()
-    transport = FakeDatagramTransport(queue, script)
-    client._udp_transport = transport
-    client._udp_queue = queue
-    client._connected = True
-    client._seq = 41
-    return client, transport
-
 
 async def test_udp_replies_are_matched_to_request_sequence():
     def script(seq, payload):
@@ -455,6 +324,7 @@ async def test_no_duplicate_poscall_when_visca_acked():
     camera = FakeCamera()
     client = make_client(camera, completion_timeout=0.05)
     assert await client.connect()
+    assert await client.verify()
     driver, cgi = make_driver(client)
 
     camera.completion_delay = 0.2  # long move: completion arrives after the window
@@ -551,7 +421,7 @@ async def test_health_reports_error_and_reconnects():
     assert health["last_error_age"] is not None
     assert health["commands_ok"] == 1 and health["commands_failed"] == 1
 
-    await until(lambda: client.connected)
+    await until(lambda: client.ready)
     health = client.health()
     assert health["reconnect_count"] == 1 and health["reconnecting"] is False
     assert health["ack_timeout"] == 0.05 and health["completion_timeout"] == 0.2

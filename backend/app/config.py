@@ -255,7 +255,14 @@ class Settings(BaseSettings):
     camera_1_username: str | None = None
     camera_1_password: str | None = None
     camera_1_visca_port: int = 1240  # VISCA-over-IP TCP port
-    camera_1_visca_udp: bool = False  # use UDP (Sony header) instead of TCP
+    camera_1_visca_udp: bool = False  # use UDP instead of TCP
+    # UDP only. "sony" = 8-byte sequence-numbered header (the behaviour so far);
+    # "raw" = bare VISCA in each datagram. Set it to what the camera's own
+    # documentation says; nothing is tried automatically.
+    camera_1_visca_framing: Literal["sony", "raw"] = "sony"
+    # Login scheme of the camera's web server (control CGI and snapshots). A
+    # rejected Digest login is never retried as Basic.
+    camera_1_http_auth: Literal["digest", "basic", "none"] = "digest"
     # VISCA-over-IP transport (app.cameras.visca). Two ACK timeouts in a row mark
     # the link dead: commands fall back to HTTP-CGI and a backoff reconnect runs.
     visca_ack_timeout_seconds: float = 0.5
