@@ -53,7 +53,13 @@ from app.easyworship.slide_expected import ExpectedTextProvider, expected_text_p
 from app.events.bus import event_bus
 from app.logging_config import get_logger
 from app.vision.executors import run_in
-from app.vision.frame_capture import device_provider, dir_provider, frame_capture, fresh_or_none
+from app.vision.frame_capture import (
+    device_label,
+    device_provider,
+    dir_provider,
+    frame_capture,
+    fresh_or_none,
+)
 from app.vision.slide_ocr import slide_ocr
 
 logger = get_logger(__name__)
@@ -419,7 +425,7 @@ async def _probe_device(
             return
         await sleep(interval)
     raise SlideVerifyConfigError(
-        f"SLIDE_VERIFY_DEVICE={settings.slide_verify_device!r} produced no frames "
+        f"SLIDE_VERIFY_DEVICE={device_label(settings.slide_verify_device)!r} produced no frames "
         f"within {window_seconds}s; check the capture device / HDMI tap"
     )
 
@@ -437,7 +443,7 @@ async def start_slide_verification() -> None:
     await _probe_device(lambda: frame_capture.get_frame(SLIDE_TAG)[0])
     logger.info(
         "Slide verification started",
-        device=settings.slide_verify_device,
+        device=device_label(settings.slide_verify_device),
         semantic=settings.slide_verify_semantic_enabled,
     )
 

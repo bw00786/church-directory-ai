@@ -85,7 +85,24 @@ same key in `.env`, as for every other setting.
 Keep credentials out of URLs. `rtsp_password` accepts `"${ENV_VAR}"`; the
 credentials are added to the URL only when it is handed to the decoder. If a
 URL does carry credentials they are removed from everything that is logged,
-returned by an API or shown in the UI, and from `GET /api/rig`.
+returned by an API or shown in the UI, and from `GET /api/rig`. That covers a
+login in the userinfo (`user:pw@host`), in the query string, and in the path
+(`/user=admin&password=...`, which some cameras use). A login written into
+`snapshot_url` is taken out before the request and sent with the camera's
+`snapshot_auth` scheme.
+
+`"${ENV_VAR}"` is read from the backend's process environment. A name that
+exists only in `.env` is not seen. If the variable is not set, the camera's
+vision input is reported `failed` with the field and variable named, and
+nothing is sent to the camera: the reference does not quietly become an empty
+password.
+
+Only camera URLs are accepted. `rtsp_url` and `CAMERA_<n>_RTSP_URL` must be
+`rtsp://` or `rtsps://` with a host, and `snapshot_url` must be `http://` or
+`https://`. The decoder can also open files, devices and other protocols, so
+anything else is refused: in `rig.yaml` as a validation error that does not
+repeat the value, and in `.env` by ignoring the setting and logging its name
+once.
 
 ### Settings
 
@@ -121,9 +138,13 @@ One `StreamOwner` per stream URL (`backend/app/vision/stream_capture.py`):
 - An open failure, a failed or timed-out read, or a run of undecodable frames
   empties the slot immediately and reopens after a backoff of 2 s doubling to
   30 s with jitter. The backoff resets after 10 s of continuous frames.
-- Stopping waits up to 3 s for the worker. If the decoder is stuck in a native
-  call the owner reports `failed / worker_blocked`, will not open a second
-  connection to the same camera, and the stuck worker can no longer publish.
+- Stopping waits one second longer than the open/read timeout (6 s with the
+  default `VISION_RTSP_TIMEOUT_MS`), so stopping while the camera is
+  unreachable is not mistaken for a stuck decoder. If the decoder really is
+  stuck in a native call the owner reports `failed / worker_blocked`, will not
+  open a second connection to the same camera, and the stuck worker can no
+  longer publish. Readers start a new worker on their next poll once the old
+  one has gone, so the stream recovers without a restart.
 
 The named input (`camera_<id>`, sampled at `VISION_SNAPSHOT_HZ`) and the legacy
 `VisionManager` both read that slot through the stream registry, so there is
@@ -176,6 +197,11 @@ Only a decoded image counts. A final 401/403, 404, a zero-byte 200, a
 non-image content type and bytes that do not decode are each reported by
 name. After rejected credentials the provider waits (30 s, doubling to 5 min)
 before trying again.
+
+A response is read in pieces and dropped once it passes 16 MiB, a whole
+response may take at most three timeouts (9 s), and a PNG or JPEG whose header
+declares more than 64 megapixels is refused before it is decoded. Each is
+reported as `too_large` or `timeout`.
 
 Fixing the authentication does not make the church camera's snapshot usable:
 with correct Digest credentials it still returns an empty body. That is why
@@ -244,6 +270,18 @@ air, with manual control available throughout. Record the result of each line.
 
 The CPU and memory figures are targets to tune against a measured baseline,
 not guarantees.
+
+## Known limits
+
+- **A wrong RTSP password looks like an unreachable stream.** OpenCV reports
+  only that the open failed, so rejected stream credentials are shown as
+  `reconnecting` with `open_failed` and retried about every 30 s for as long
+  as the app runs. Check the camera's lockout policy before leaving a camera
+  configured with credentials that are known to be wrong. The snapshot source
+  does tell the two apart and backs off to 5 minutes.
+- **`"${ENV_VAR}"` can name any variable in the backend's environment.** The
+  rig profile is changed only with the admin key (`PUT /api/rig`), and a
+  reference takes effect at the next restart.
 
 ## Not covered here
 

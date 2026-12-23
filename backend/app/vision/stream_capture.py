@@ -44,7 +44,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
 from app.logging_config import get_logger
-from app.vision.endpoints import mask_url
+from app.vision.endpoints import STREAM_SCHEMES, has_scheme, mask_url
 from app.vision.input_states import (
     STATE_CONNECTING,
     STATE_FAILED,
@@ -72,6 +72,8 @@ BACKOFF_MAX_SECONDS = 30.0
 BACKOFF_JITTER = 0.25  # +/- fraction of the delay
 SUSTAINED_SUCCESS_SECONDS = 10.0
 SUMMARY_SECONDS = 60.0
+STOP_TIMEOUT_SECONDS = 3.0
+STOP_MARGIN_SECONDS = 1.0  # a stop waits this much longer than a bounded open/read can take
 
 
 @dataclass(frozen=True)
@@ -146,6 +148,9 @@ def rtsp_capture_factory(timeout_ms: int = 5000) -> CaptureFactory:
     def factory(url: str) -> Any:
         if cv2 is None:
             raise RuntimeError("opencv-python is required for RTSP capture")
+        if not has_scheme(url, STREAM_SCHEMES):
+            # FFmpeg would also open a file, a device, a pipe or another protocol.
+            raise ValueError("not an rtsp:// or rtsps:// URL")
         os.environ.setdefault(RTSP_TRANSPORT_ENV, RTSP_TRANSPORT_OPTIONS)
         if not bounded_reads_supported():
             return cv2.VideoCapture(url, cv2.CAP_FFMPEG)
@@ -154,6 +159,7 @@ def rtsp_capture_factory(timeout_ms: int = 5000) -> CaptureFactory:
             params += [int(getattr(cv2, name)), int(timeout_ms)]
         return cv2.VideoCapture(url, cv2.CAP_FFMPEG, params)
 
+    factory.timeout_seconds = timeout_ms / 1000.0  # type: ignore[attr-defined]
     return factory
 
 
@@ -200,6 +206,10 @@ class StreamOwner:
         self.url = url
         self.endpoint = mask_url(url)
         self._factory = capture_factory or rtsp_capture_factory()
+        # A stop must outlast one bounded open/read, or stopping during a
+        # camera outage would be mistaken for a worker stuck in the backend.
+        bounded = float(getattr(self._factory, "timeout_seconds", 0.0))
+        self.stop_timeout = max(STOP_TIMEOUT_SECONDS, bounded + STOP_MARGIN_SECONDS)
         self._publish_interval = 1.0 / max(publish_hz, MIN_PUBLISH_HZ)
         self._stall_seconds = stall_seconds
         self._max_read_failures = max(1, max_read_failures)
@@ -212,6 +222,7 @@ class StreamOwner:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._token: Optional[object] = None  # identity of the worker allowed to publish
+        self._retired = False  # dropped by the registry: never started again
 
         self._packet: Optional[FramePacket] = None
         self._sequence = 0
@@ -246,6 +257,8 @@ class StreamOwner:
         """Start the worker. False when an earlier worker is still blocked in
         the capture backend: a second one would open a duplicate connection."""
         with self._life_lock:
+            if self._retired:
+                return False
             if self._thread is not None and self._thread.is_alive():
                 if self._token is not None:
                     return True
@@ -262,9 +275,24 @@ class StreamOwner:
             self._thread.start()
             return True
 
-    def stop(self, timeout: float = 3.0) -> bool:
+    def ensure_running(self) -> bool:
+        """Start the worker again if it is not running. Readers call this on
+        every poll, so a worker that was refused while an earlier one was
+        still winding down is started as soon as that one has gone."""
+        return self.running or self.start()
+
+    def retire(self) -> None:
+        """The registry has dropped this owner. A reader that still holds it
+        (one last poll racing a shutdown) can no longer start a worker that
+        nothing would ever stop."""
+        with self._life_lock:
+            self._retired = True
+
+    def stop(self, timeout: Optional[float] = None) -> bool:
         """Stop the worker and release the capture. False when the worker did
-        not exit within ``timeout`` (blocked native call)."""
+        not exit within ``timeout`` (default :attr:`stop_timeout`): a blocked
+        native call."""
+        timeout = self.stop_timeout if timeout is None else timeout
         with self._life_lock:
             thread = self._thread
             self._token = None
@@ -280,14 +308,16 @@ class StreamOwner:
             return True
 
     def _mark_blocked(self) -> None:
+        first = self._failure != "worker_blocked"
         self._state = STATE_FAILED
         self._failure = "worker_blocked"
         self._last_error = (
             "capture backend did not return; restart the backend to release the stream"
         )
-        logger.error(
-            "Vision stream worker is blocked in the capture backend", endpoint=self.endpoint
-        )
+        if first:  # readers retry on every poll: say it once
+            logger.error(
+                "Vision stream worker is blocked in the capture backend", endpoint=self.endpoint
+            )
 
     # -- access ---------------------------------------------------------------
     def latest(self) -> Optional[FramePacket]:
@@ -478,22 +508,32 @@ class StreamRegistry:
             owner.start()
             return owner
 
-    def release(self, owner: StreamOwner, timeout: float = 3.0) -> bool:
+    def release(self, owner: StreamOwner, timeout: Optional[float] = None) -> bool:
         """Drop one reference; the last one stops the owner. False when the
         worker would not stop (the owner then stays registered so the stream
-        is not opened a second time)."""
+        is not opened a second time).
+
+        The stop runs outside the registry lock: it can wait several seconds
+        on a camera that is not answering, and other cameras must not wait
+        with it."""
+        url = owner.url
         with self._lock:
-            url = owner.url
             if self._owners.get(url) is not owner:
                 return True
             self._refs[url] = max(0, self._refs[url] - 1)
             if self._refs[url] > 0:
                 return True
-            if not owner.stop(timeout):
-                return False
-            del self._owners[url]
-            del self._refs[url]
-            return True
+        stopped = owner.stop(timeout)
+        with self._lock:
+            if self._owners.get(url) is not owner:
+                return stopped
+            if self._refs[url] > 0:
+                owner.start()  # acquired again while it was stopping: keep it going
+            elif stopped:
+                owner.retire()
+                del self._owners[url]
+                del self._refs[url]
+        return stopped
 
     def references(self, url: str) -> int:
         with self._lock:
@@ -504,13 +544,14 @@ class StreamRegistry:
             owners = list(self._owners.values())
         return [owner.status() for owner in owners]
 
-    def shutdown(self, timeout: float = 3.0) -> None:
+    def shutdown(self, timeout: Optional[float] = None) -> None:
         """Stop every owner (process exit / tests)."""
         with self._lock:
             owners = list(self._owners.values())
             self._owners.clear()
             self._refs.clear()
         for owner in owners:
+            owner.retire()
             owner.stop(timeout)
 
 

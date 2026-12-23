@@ -342,9 +342,11 @@ async def test_legacy_source_error_does_not_reveal_credentials(registry, monkeyp
     assert wait_for(lambda: len(factory.streams) == 1 and factory.streams[0].grabbed > 0)
     assert factory.streams[0].stall()
     monkeypatch.setattr(registry, "release", lambda owner: False)  # the worker would not stop
-    with pytest.raises(ConnectionError) as error:
-        await source.disconnect()
-    assert "hunter2" not in str(error.value) and "camera.test:554/2" in str(error.value)
+    log = LogRecorder()
+    monkeypatch.setattr(frame_source, "logger", log)
+    await source.disconnect()  # reported, not raised: the caller has other sources to release
+    assert log.count("error", "RTSP stream did not stop cleanly") == 1
+    assert "hunter2" not in log.text() and "camera.test:554/2" in log.text()
     factory.streams[0].gate.set()
 
 

@@ -25,6 +25,8 @@ church:
 # ATEM input the camera's SDI/HDMI feeds; two cameras may not share one.
 # `password` may be a literal or an environment reference "${VAR}" that is
 # resolved when the camera connects and never echoed back by GET /api/rig.
+# The variable must be set in the backend's process environment (a name that
+# exists only in .env is not seen); an unset one is reported, not sent empty.
 # Changing this section needs a backend restart (cameras connect at startup).
 cameras:
   - id: 1

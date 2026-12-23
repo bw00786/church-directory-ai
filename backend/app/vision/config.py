@@ -4,6 +4,11 @@ from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.config import Settings, blank_to_none
+from app.logging_config import get_logger
+from app.vision.endpoints import STREAM_SCHEMES, has_scheme
+
+logger = get_logger(__name__)
+_refused: set[str] = set()  # settings already reported as not an RTSP URL
 
 CAMERA_RTSP_FIELDS = ("camera_1_rtsp_url", "camera_2_rtsp_url", "camera_3_rtsp_url", "camera_4_rtsp_url")
 
@@ -34,8 +39,18 @@ class VisionSettings(BaseSettings):
         return blank_to_none(value, info.field_name)
 
     def rtsp_url(self, camera_id: int) -> str | None:
-        """``CAMERA_<id>_RTSP_URL``, or None when unset or the id has no setting."""
-        return getattr(self, f"camera_{int(camera_id)}_rtsp_url", None)
+        """``CAMERA_<id>_RTSP_URL``, or None when unset, when the id has no
+        setting, or when the value is not an ``rtsp://`` / ``rtsps://`` URL
+        (the capture backend would also open files, devices and other
+        protocols). A refused value is reported once, by setting name only."""
+        field = f"camera_{int(camera_id)}_rtsp_url"
+        url = getattr(self, field, None)
+        if not url or has_scheme(url, STREAM_SCHEMES):
+            return url
+        if field not in _refused:
+            _refused.add(field)
+            logger.error("Camera stream setting ignored: not an rtsp:// or rtsps:// URL", setting=field.upper())
+        return None
 
     video_fps: int = 30
     vision_fps: int = 3

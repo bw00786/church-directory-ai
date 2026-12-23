@@ -138,3 +138,31 @@ class LogRecorder:
 
     def count(self, level, message) -> int:
         return sum(1 for lvl, msg, _ in self.calls if lvl == level and msg == message)
+
+
+def record_registrations(monkeypatch):
+    """Point ``app.vision.startup`` at recording stand-ins, so registering the
+    vision inputs opens nothing. Returns ``{"inputs": ..., "unavailable": ...}``."""
+    from app.config import settings
+    from app.vision import startup
+
+    seen = {"inputs": {}, "unavailable": {}}
+    monkeypatch.setattr(
+        startup.frame_capture,
+        "register_input",
+        lambda tag, provider: seen["inputs"].__setitem__(tag, provider),
+    )
+    monkeypatch.setattr(
+        startup.frame_capture,
+        "mark_unavailable",
+        lambda tag, state, reason: seen["unavailable"].__setitem__(tag, (state, reason)),
+    )
+    monkeypatch.setattr(startup, "stream_provider", lambda url, **options: ("rtsp", url))
+    monkeypatch.setattr(startup, "snapshot_provider", lambda url, auth: ("snapshot", url, auth))
+    monkeypatch.setattr(startup, "device_provider", lambda device: ("device", device))
+    monkeypatch.setattr(settings, "vision_frame_source", "live")
+    monkeypatch.setattr(settings, "vision_program_device", None)
+    monkeypatch.setattr(settings, "vision_camera_source", "auto")
+    for n in range(1, 5):
+        monkeypatch.delenv(f"CAMERA_{n}_RTSP_URL", raising=False)
+    return seen

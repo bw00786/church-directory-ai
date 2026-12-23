@@ -63,6 +63,10 @@ VisionSource = Literal["auto", "rtsp", "snapshot", "disabled"]
 HTTP_DEFAULT_PORT = 80
 CAMERA_SECRET_FIELDS = ("password", "rtsp_password")
 CAMERA_URL_FIELDS = ("snapshot_url", "rtsp_url")
+# Fields whose rejected value is never repeated in a validation message.
+_NEVER_ECHOED = frozenset(CAMERA_SECRET_FIELDS + CAMERA_URL_FIELDS)
+# The login fields each frame source reads; "${VAR}" in one must resolve.
+_SOURCE_LOGIN_FIELDS = {"rtsp": ("rtsp_username", "rtsp_password"), "snapshot": ("username", "password")}
 
 CueAdvance = Literal["manual", "timer", "song_end", "ai"]
 CueTransition = Literal["cut", "auto"]
@@ -81,6 +85,15 @@ def resolve_env_ref(value: Optional[str]) -> Optional[str]:
     if not match:
         return value
     return os.environ.get(match.group(1))
+
+
+def unresolved_env_ref(value: Optional[str]) -> Optional[str]:
+    """The variable name when ``value`` is ``"${NAME}"`` and NAME is not set in
+    the process environment (a name in ``.env`` alone is not enough)."""
+    match = _ENV_REF.match((value or "").strip())
+    if match and match.group(1) not in os.environ:
+        return match.group(1)
+    return None
 
 
 class _Strict(BaseModel):
@@ -113,6 +126,36 @@ class CameraSpec(_Strict):
         if not self.name:
             self.name = f"Camera {self.id}"
         return self
+
+    @field_validator("rtsp_url")
+    @classmethod
+    def _rtsp_only(cls, value: Optional[str]) -> Optional[str]:
+        from app.vision.endpoints import STREAM_SCHEMES, has_scheme
+
+        # The capture backend also opens files, devices and other protocols.
+        if value and not has_scheme(value, STREAM_SCHEMES):
+            raise ValueError("must be an rtsp:// or rtsps:// URL with a host")
+        return value
+
+    @field_validator("snapshot_url")
+    @classmethod
+    def _http_only(cls, value: Optional[str]) -> Optional[str]:
+        from app.vision.endpoints import HTTP_SCHEMES, has_scheme
+
+        if value and not has_scheme(value, HTTP_SCHEMES):
+            raise ValueError("must be an http:// or https:// URL with a host")
+        return value
+
+    def unresolved_env_refs(self, mode: str) -> list[str]:
+        """``field: ${NAME}`` for each login field of ``mode`` (``rtsp`` or
+        ``snapshot``) that refers to an environment variable which is not set.
+        Such a reference would otherwise quietly become "no password"."""
+        missing = []
+        for field in _SOURCE_LOGIN_FIELDS.get(mode, ()):
+            name = unresolved_env_ref(getattr(self, field))
+            if name:
+                missing.append(f"{field}: ${{{name}}}")
+        return missing
 
     def resolved_username(self) -> Optional[str]:
         return resolve_env_ref(self.username)
@@ -585,11 +628,10 @@ def _mask_camera(camera: dict) -> None:
         if camera.get(field):
             camera[field] = MASK
     for field in CAMERA_URL_FIELDS:
-        url = camera.get(field)
-        if url and "@" in url:
+        if camera.get(field):
             from app.vision.endpoints import mask_url
 
-            camera[field] = mask_url(url)
+            camera[field] = mask_url(camera[field])
 
 
 def synonym_cue_ids(key: str) -> list[str]:
@@ -613,10 +655,12 @@ def _error_location(parts: Any) -> str:
 
 
 def _error_line(error: Any, label: str) -> str:
-    loc = _error_location(error.get("loc", ()))
+    parts = error.get("loc", ())
+    loc = _error_location(parts)
     message = error.get("msg", "invalid value").removeprefix("Value error, ")
     value = error.get("input")
-    hidden = error.get("type") == "missing" or isinstance(value, (dict, list))
+    secret = bool(parts) and parts[-1] in _NEVER_ECHOED  # a password, or a URL that may hold one
+    hidden = secret or error.get("type") == "missing" or isinstance(value, (dict, list))
     shown = "" if hidden else f" (got {value!r})"
     where = f"{label}: {loc}" if loc else label
     return f"{where}: {message}{shown}"

@@ -66,5 +66,8 @@ def test_flags_a_dotenv_comment_loaded_as_a_secret():
     )
     assert len(problems) == 2
     assert problems[0].startswith("API_KEY holds a .env comment") and problems[1].startswith("SECRET_KEY holds")
+    # A one-word comment is still a comment (and "# admin-role-key-goes-here" is long enough to pass as a key).
+    short = placeholder_secret_problems(_settings(api_admin_key="# admin-role-key-goes-here", postgres_password="# changeme"))
+    assert [problem.split()[0] for problem in short] == ["API_ADMIN_KEY", "POSTGRES_PASSWORD"]
     # A real secret that merely starts with "#" is not a comment.
     assert placeholder_secret_problems(_settings(api_key="#Xk9-operator-key", camera_1_password="#1Church")) == []

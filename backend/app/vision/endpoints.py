@@ -8,10 +8,17 @@ logged, raised, published on the event bus or shown by an API goes through
 
 from __future__ import annotations
 
-from typing import Optional
-from urllib.parse import quote, urlsplit, urlunsplit
+import re
+from typing import Optional, Sequence
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 MASKED_ENDPOINT = "<unparseable endpoint>"
+STREAM_SCHEMES = ("rtsp", "rtsps")
+HTTP_SCHEMES = ("http", "https")
+# Some cameras take the login in the path (``/user=admin&password=x&channel=1``).
+_SECRET_PARAMETER = re.compile(
+    r"(?i)\b(pass(?:word|wd)?|pwd|token|secret|key|auth|usr|user(?:name)?|login)=[^&/;,]*"
+)
 
 
 def _host_port(parts) -> str:
@@ -39,9 +46,37 @@ def mask_url(url: Optional[str]) -> Optional[str]:
             or "@" in parts.path + parts.query + parts.fragment
         ):
             return MASKED_ENDPOINT
-        return urlunsplit((parts.scheme, _host_port(parts), parts.path, "", ""))
+        path = _SECRET_PARAMETER.sub(lambda found: f"{found.group(1)}=***", parts.path)
+        return urlunsplit((parts.scheme, _host_port(parts), path, "", ""))
     except ValueError:
         return MASKED_ENDPOINT
+
+
+def has_scheme(url: Optional[str], schemes: Sequence[str]) -> bool:
+    """True when ``url`` is ``scheme://host...`` with one of ``schemes``.
+
+    The capture backend (FFmpeg) also opens files, devices, pipes and other
+    protocols; a camera URL is only ever handed to it after this check."""
+    try:
+        parts = urlsplit(str(url or ""))
+        return parts.scheme.lower() in schemes and bool(parts.hostname)
+    except ValueError:
+        return False
+
+
+def split_credentials(url: str) -> tuple[str, Optional[str], Optional[str]]:
+    """``(url without userinfo, username, password)``, both percent-decoded.
+
+    An HTTP client would send credentials left in the URL as Basic and print
+    the URL in its own request log, so they are taken out and passed as
+    authentication instead. Raises ValueError for a URL that cannot be parsed.
+    """
+    parts = urlsplit(url)
+    if parts.username is None and parts.password is None:
+        return url, None, None
+    clean = urlunsplit((parts.scheme, _host_port(parts), parts.path, parts.query, parts.fragment))
+    password = unquote(parts.password) if parts.password is not None else None
+    return clean, unquote(parts.username or "") or None, password
 
 
 def with_credentials(url: str, username: Optional[str], password: Optional[str]) -> str:

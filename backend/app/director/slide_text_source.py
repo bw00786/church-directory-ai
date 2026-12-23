@@ -43,7 +43,7 @@ from app.easyworship.slide_verification import (
     register_slide_capture_input,
 )
 from app.logging_config import get_logger
-from app.vision.frame_capture import frame_capture, fresh_or_none
+from app.vision.frame_capture import device_label, frame_capture, fresh_or_none
 from app.vision.slide_ocr import slide_ocr
 
 logger = get_logger(__name__)
@@ -476,7 +476,7 @@ async def start_song_follower_capture() -> None:
             "(EasyWorship PC) capture device, or supply slide texts"
         )
         return
-    logger.info("Song follower slides capture started", device=settings.slide_verify_device)
+    logger.info("Song follower slides capture started", device=device_label(settings.slide_verify_device))
 
 
 # Module-level singletons

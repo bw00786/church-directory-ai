@@ -18,6 +18,13 @@ Every response is classified, and only a decoded image counts as a frame:
   church's Camera 1). Rejected before any decoding is attempted.
 - ``invalid_mime``                 a body that says it is not an image
 - ``invalid_image``                bytes that do not decode to a BGR frame
+- ``too_large``                    a body over 16 MiB, or an image header that
+  declares more than 64 megapixels. The body is read in pieces and dropped at
+  the limit, and an oversized image is refused before it is decoded.
+
+Credentials written into the URL (``http://user:pw@host/...``) are taken out
+before the request and used as authentication with the configured scheme, so
+they are neither sent as Basic nor printed by the HTTP client's request log.
 
 Failures are logged once when the category changes, never per poll. Nothing
 here logs credentials, ``Authorization`` or ``WWW-Authenticate`` values.
@@ -26,13 +33,14 @@ here logs credentials, ``Authorization`` or ``WWW-Authenticate`` values.
 from __future__ import annotations
 
 import contextlib
+import struct
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from app.cameras.http_auth import build_http_auth
 from app.logging_config import get_logger
-from app.vision.endpoints import mask_url
+from app.vision.endpoints import mask_url, split_credentials
 from app.vision.input_states import (
     STATE_AUTH_FAILED,
     STATE_CONNECTING,
@@ -56,6 +64,13 @@ except ImportError:  # pragma: no cover
 
 AUTH_COOLDOWN_INITIAL_SECONDS = 30.0
 AUTH_COOLDOWN_MAX_SECONDS = 300.0
+MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+MAX_SNAPSHOT_PIXELS = 64_000_000
+TOTAL_TIMEOUT_FACTOR = 3.0  # a whole response may take this many per-operation timeouts
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# JPEG start-of-frame markers (they carry the image size); C4, C8 and CC are not frames.
+_JPEG_FRAME_MARKERS = frozenset(range(0xC0, 0xD0)) - {0xC4, 0xC8, 0xCC}
+_JPEG_STANDALONE_MARKERS = frozenset(range(0xD0, 0xDA)) | {0x01}
 
 _STATUS_FAILURES = {401: "auth_failed", 407: "auth_failed", 403: "forbidden", 404: "not_found"}
 _AUTH_FAILURES = frozenset({"auth_failed", "forbidden"})
@@ -77,23 +92,86 @@ def decode_image(body: bytes):
     return frame if frame_size(frame) is not None else None
 
 
+def image_dimensions(body: bytes) -> Optional[Tuple[int, int]]:
+    """``(width, height)`` from a PNG or JPEG header; None for anything else."""
+    if body[:8] == _PNG_SIGNATURE and len(body) >= 24:
+        width, height = struct.unpack(">II", body[16:24])
+        return width, height
+    if body[:2] == b"\xff\xd8":
+        return _jpeg_dimensions(body)
+    return None
+
+
+def _jpeg_dimensions(body: bytes) -> Optional[Tuple[int, int]]:
+    position = 2
+    while position + 9 <= len(body) and body[position] == 0xFF:
+        marker = body[position + 1]
+        if marker in _JPEG_FRAME_MARKERS:
+            height, width = struct.unpack(">HH", body[position + 5 : position + 9])
+            return width, height
+        if marker == 0xFF:  # fill byte before a marker
+            position += 1
+        elif marker in _JPEG_STANDALONE_MARKERS:
+            position += 2
+        else:
+            position += 2 + int.from_bytes(body[position + 2 : position + 4], "big")
+    return None
+
+
+def _oversized(body: bytes) -> bool:
+    size = image_dimensions(body)
+    return size is not None and size[0] * size[1] > MAX_SNAPSHOT_PIXELS
+
+
+def read_capped(
+    resp: Any,
+    limit: int = MAX_SNAPSHOT_BYTES,
+    deadline: Optional[float] = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> Optional[bytes]:
+    """The response body, or None when it is larger than ``limit``. Raises
+    TimeoutError when the body is still arriving after ``deadline``."""
+    declared = resp.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > limit:
+        return None
+    chunks, size = [], 0
+    for chunk in resp.iter_bytes():
+        size += len(chunk)
+        if size > limit:
+            return None
+        if deadline is not None and clock() > deadline:
+            raise TimeoutError("snapshot body took too long")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _status_failure(status: int) -> Optional[str]:
+    if status in _STATUS_FAILURES:
+        return _STATUS_FAILURES[status]
+    if 300 <= status < 400:
+        return "redirect_refused"
+    return None if status == 200 else f"http_{status}"
+
+
 def classify_response(
-    resp: Any, decode: Callable[[bytes], Any] = decode_image
+    resp: Any,
+    decode: Callable[[bytes], Any] = decode_image,
+    read: Callable[[Any], Optional[bytes]] = read_capped,
 ) -> Tuple[Any, Optional[str]]:
     """``(frame, None)`` for a usable image, else ``(None, failure_category)``."""
-    status = resp.status_code
-    if status in _STATUS_FAILURES:
-        return None, _STATUS_FAILURES[status]
-    if 300 <= status < 400:
-        return None, "redirect_refused"
-    if status != 200:
-        return None, f"http_{status}"
-    body = resp.content
+    failure = _status_failure(resp.status_code)
+    if failure is not None:
+        return None, failure
+    body = read(resp)
+    if body is None:
+        return None, "too_large"
     if not body:
         return None, "empty_response"
     mime = resp.headers.get("content-type", "").split(";")[0].strip().lower()
     if mime and not mime.startswith("image/"):
         return None, "invalid_mime"
+    if _oversized(body):
+        return None, "too_large"
     frame = decode(body)
     return (frame, None) if frame is not None else (None, "invalid_image")
 
@@ -123,9 +201,11 @@ class SnapshotSource:
         decode: Callable[[bytes], Any] = decode_image,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._url = url
+        self._url, url_username, url_password = split_credentials(url)
         self.endpoint = mask_url(url)
         self._auth = _as_auth(auth)
+        if self._auth is None and url_username:
+            self._auth = build_http_auth(url_username, url_password)
         self._transport = transport
         self._timeout = timeout
         self._decode = decode
@@ -184,9 +264,15 @@ class SnapshotSource:
         """One request -> ``(frame, failure_category)``."""
         import httpx
 
+        deadline = self._clock() + self._timeout * TOTAL_TIMEOUT_FACTOR
         try:
-            return classify_response(self._http().get(self._url), self._decode)
-        except httpx.TimeoutException:
+            with self._http().stream("GET", self._url) as resp:
+                return classify_response(
+                    resp,
+                    self._decode,
+                    lambda r: read_capped(r, deadline=deadline, clock=self._clock),
+                )
+        except (httpx.TimeoutException, TimeoutError):
             category = "timeout"
         except Exception:  # noqa: BLE001 - any transport error: drop the connection and retry later
             category = "unreachable"

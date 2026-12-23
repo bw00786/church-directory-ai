@@ -20,7 +20,10 @@ PTZOPTICS_DEFAULT_PASSWORDS = frozenset({"smgadmin", "admin"})
 # loads the explanation as the value (python-dotenv only strips a comment that
 # follows a value), which turns a public sentence into a working credential.
 SECRET_SETTINGS = ("api_key", "api_admin_key", "secret_key", "postgres_password", "camera_1_password")
-_COMMENT_AS_VALUE = re.compile(r"^#\s*\S+\s+\S+")  # "#" then prose: at least two words
+# "#" then a space is a comment however short it is ("# changeme"). A value
+# that starts with "#" and no space ("#1Church") can be a real secret and is
+# left alone.
+_COMMENT_AS_VALUE = re.compile(r"^#\s")
 
 
 def comment_as_secret_problems(settings: Any) -> list[str]:

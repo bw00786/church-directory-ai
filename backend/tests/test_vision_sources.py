@@ -8,7 +8,7 @@ import re
 import httpx
 import numpy as np
 import pytest
-from _vision_fakes import EventLog, LogRecorder
+from _vision_fakes import EventLog, LogRecorder, record_registrations
 
 from app.cameras.http_auth import build_http_auth
 from app.config import Settings, settings
@@ -269,26 +269,7 @@ def _reset_rig():
 @pytest.fixture
 def registered(monkeypatch):
     """Run ``_register_inputs`` against recording stand-ins; returns the result."""
-    seen = {"inputs": {}, "unavailable": {}}
-    monkeypatch.setattr(
-        startup.frame_capture,
-        "register_input",
-        lambda tag, provider: seen["inputs"].__setitem__(tag, provider),
-    )
-    monkeypatch.setattr(
-        startup.frame_capture,
-        "mark_unavailable",
-        lambda tag, state, reason: seen["unavailable"].__setitem__(tag, (state, reason)),
-    )
-    monkeypatch.setattr(startup, "stream_provider", lambda url, **options: ("rtsp", url))
-    monkeypatch.setattr(startup, "snapshot_provider", lambda url, auth: ("snapshot", url, auth))
-    monkeypatch.setattr(startup, "device_provider", lambda device: ("device", device))
-    monkeypatch.setattr(settings, "vision_frame_source", "live")
-    monkeypatch.setattr(settings, "vision_program_device", None)
-    monkeypatch.setattr(settings, "vision_camera_source", "auto")
-    for n in range(1, 5):
-        monkeypatch.delenv(f"CAMERA_{n}_RTSP_URL", raising=False)
-    return seen
+    return record_registrations(monkeypatch)
 
 
 def install_cameras(*cameras):

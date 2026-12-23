@@ -45,7 +45,16 @@ the on-site acceptance checklist.
   refuses a secret whose value is a comment. **Check an existing `.env` for
   those keys.** Vision rates and timeouts must be positive.
 - **Security.** Credentials in camera URLs are masked in logs, status, thread
-  names, errors and `GET /api/rig`.
+  names, errors and `GET /api/rig`, whether they sit in the userinfo, the
+  query string or the path. A login written into `snapshot_url` is sent with
+  the camera's auth scheme and never in the URL. `rtsp_url` /
+  `CAMERA_<n>_RTSP_URL` must be `rtsp://` or `rtsps://` and `snapshot_url`
+  `http://` or `https://`; nothing else reaches the decoder. A `"${VAR}"`
+  credential that is not set marks the input `failed` instead of becoming an
+  empty password. Snapshot responses are capped at 16 MiB and 64 megapixels.
+  The HTTP client's per-request log line (which prints the URL) is off.
+  Validation messages no longer repeat a rejected password or URL.
+  `/health/ready` shows each input's condition but not its address.
 - **New settings:** `VISION_CAMERA_SOURCE`, `VISION_STARTUP_GRACE_SECONDS`,
   `VISION_RTSP_TIMEOUT_MS`, `VISION_RING_MAX_MB`. New rig camera fields:
   `vision_source`, `rtsp_username`, `rtsp_password`, `snapshot_auth`.

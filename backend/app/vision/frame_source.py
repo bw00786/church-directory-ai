@@ -18,11 +18,14 @@ except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore
 
 from app.config import settings
+from app.logging_config import get_logger
 
 from .endpoints import mask_url
 from .executors import run_in
 from .models import FrameMetadata, VideoSourceType
 from .stream_capture import rtsp_capture_factory, stream_registry
+
+logger = get_logger(__name__)
 
 
 class VideoSource(ABC):
@@ -75,19 +78,28 @@ class RTSPSource(VideoSource):
             return
         if cv2 is None:
             raise RuntimeError("opencv-python is required for RTSP sources")
-        self._owner = self._registry.acquire(
+        # Off the event loop: the registry can be waiting on a stream that is stopping.
+        self._owner = await run_in(
+            "capture",
+            self._registry.acquire,
             self.rtsp_url,
             publish_hz=self._sample_hz,
             capture_factory=rtsp_capture_factory(settings.vision_rtsp_timeout_ms),
         )
 
     async def disconnect(self) -> None:
+        """Release the stream. A worker that will not stop is reported, not
+        raised: the caller is shutting down and has other sources to release;
+        the stream's status shows ``worker_blocked``."""
         owner, self._owner = self._owner, None
         if owner is not None and not await run_in("capture", self._registry.release, owner):
-            raise ConnectionError(f"RTSP stream did not stop cleanly: {self.endpoint}")
+            logger.error("RTSP stream did not stop cleanly", endpoint=self.endpoint, camera_id=self.camera_id)
 
     async def get_frame(self) -> tuple[Any | None, FrameMetadata | None]:
-        packet = self._owner.latest() if self._owner is not None else None
+        if self._owner is None:
+            return None, None
+        self._owner.ensure_running()
+        packet = self._owner.latest()
         if packet is None:
             return None, None
         key = (packet.generation, packet.sequence)

@@ -429,7 +429,9 @@ def stream_provider(url: str, hz: Optional[float] = None, registry=None, **owner
             return state["owner"]
 
     def packet() -> Optional[FramePacket]:
-        return owner().latest()
+        current = owner()
+        current.ensure_running()
+        return current.latest()
 
     def provide():
         current = packet()
@@ -456,6 +458,15 @@ def stream_provider(url: str, hz: Optional[float] = None, registry=None, **owner
 RETRIEVE_WAIT_SECONDS = 0.1  # how long a reader waits for the grab thread's lock
 
 
+def device_label(device: Any) -> str:
+    """A capture device as it may be shown: an index or name as is, a URL (an
+    IP encoder) with its credentials removed."""
+    from app.vision.endpoints import mask_url
+
+    text = str(device)
+    return (mask_url(text) or text) if "://" in text else text
+
+
 class DeviceGrabber:
     """Continuously ``grab()`` a cv2 capture on a background thread and keep
     only the newest frame; ``latest()`` ``retrieve()``s it on demand.
@@ -480,6 +491,7 @@ class DeviceGrabber:
         idle_sleep: float = 0.001,
     ) -> None:
         self.device = int(device) if str(device).isdigit() else device
+        self.label = device_label(self.device)  # what logs and status show
         self._factory = capture_factory or self._cv2_factory
         self._reopen_after = max(1, reopen_after)
         self._reopen_delay = reopen_delay
@@ -518,7 +530,7 @@ class DeviceGrabber:
             return
         self._stop.clear()
         self._thread = threading.Thread(
-            target=self._run, name=f"frame-grab-{self.device}", daemon=True
+            target=self._run, name=f"frame-grab-{self.label}", daemon=True
         )
         self._thread.start()
 
@@ -548,7 +560,7 @@ class DeviceGrabber:
             self._cap = cap
             self._pending = False
         if self._open_failed:
-            logger.info("Capture device opened", device=self.device)
+            logger.info("Capture device opened", device=self.label)
         self._open_failed = False
         self._open_backoff.reset()
         self.opens += 1
@@ -561,7 +573,7 @@ class DeviceGrabber:
             return
         self._open_failed = True
         self._last_open_log = now
-        logger.warning("Capture device not opened; retrying with backoff", device=self.device, detail=detail)
+        logger.warning("Capture device not opened; retrying with backoff", device=self.label, detail=detail)
 
     def _release(self) -> None:
         with self._lock:
@@ -612,7 +624,7 @@ class DeviceGrabber:
         if consecutive < self._reopen_after:
             self._stop.wait(0.01)
             return consecutive
-        logger.warning("Capture device stalled; reopening", device=self.device)
+        logger.warning("Capture device stalled; reopening", device=self.label)
         self._release()
         self.reopens += 1
         self._stop.wait(self._reopen_delay)
@@ -661,7 +673,7 @@ class DeviceGrabber:
         failed = self._open_failed
         return {
             "source": "device",
-            "endpoint": str(self.device),
+            "endpoint": self.label,
             "state": STATE_FAILED if failed else STATE_READY,
             "failure": "open_failed" if failed else None,
             "reconnects": self.reopens,

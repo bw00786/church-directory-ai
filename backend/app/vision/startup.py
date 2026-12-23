@@ -33,6 +33,7 @@ from app.vision.frame_capture import (
     snapshot_provider,
     stream_provider,
 )
+from app.vision.endpoints import split_credentials
 from app.vision.perception import perception_loop
 from app.vision.stream_capture import rtsp_capture_factory
 
@@ -45,19 +46,43 @@ def _camera_provider(camera, tag: str) -> Optional[FrameProvider]:
     if mode == "disabled":
         frame_capture.mark_unavailable(tag, STATE_DISABLED, "vision_source is disabled")
         return None
-    if mode == "rtsp":
-        url = camera.stream_url_with_credentials()
-        if not url:
-            reason = f"vision_source is rtsp but camera {camera.id} has no rtsp_url / CAMERA_{camera.id}_RTSP_URL"
-            logger.error("Vision camera input misconfigured", tag=tag, reason=reason)
-            frame_capture.mark_unavailable(tag, STATE_FAILED, reason)
-            return None
-        return stream_provider(url, capture_factory=rtsp_capture_factory(settings.vision_rtsp_timeout_ms))
+    missing = camera.unresolved_env_refs(mode)
+    if missing:
+        # An unset "${VAR}" would otherwise become a login with no password,
+        # retried against the camera for as long as the app runs.
+        return _misconfigured(tag, f"not set in the environment: {', '.join(missing)}")
+    return _rtsp_provider(camera, tag) if mode == "rtsp" else _snapshot_provider(camera, tag)
+
+
+def _misconfigured(tag: str, reason: str) -> None:
+    logger.error("Vision camera input misconfigured", tag=tag, reason=reason)
+    frame_capture.mark_unavailable(tag, STATE_FAILED, reason)
+
+
+def _rtsp_provider(camera, tag: str) -> Optional[FrameProvider]:
+    url = camera.stream_url_with_credentials()
+    if not url:
+        return _misconfigured(
+            tag, f"vision_source is rtsp but camera {camera.id} has no rtsp_url / CAMERA_{camera.id}_RTSP_URL"
+        )
+    return stream_provider(url, capture_factory=rtsp_capture_factory(settings.vision_rtsp_timeout_ms))
+
+
+def _snapshot_provider(camera, tag: str) -> Optional[FrameProvider]:
     url = camera.snapshot()
     if not url:
         return None
-    auth = build_http_auth(camera.resolved_username(), camera.resolved_password(), camera.snapshot_auth)
-    return snapshot_provider(url, auth)
+    try:
+        # A login written into the URL is used as authentication with the
+        # camera's scheme, never sent in the URL itself.
+        url, url_username, url_password = split_credentials(url)
+    except ValueError:
+        return _misconfigured(tag, "snapshot_url is not a valid URL")
+    if url_username:
+        username, password = url_username, url_password
+    else:
+        username, password = camera.resolved_username(), camera.resolved_password()
+    return snapshot_provider(url, build_http_auth(username, password, camera.snapshot_auth))
 
 
 def _register_inputs() -> None:
