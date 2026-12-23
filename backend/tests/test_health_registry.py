@@ -14,7 +14,8 @@ def test_component_health_never_raises(monkeypatch):
     monkeypatch.setitem(registry.PROBES, "database", boom)
     health = registry.component_health()
     assert health["database"]["status"] == "degraded"
-    assert "probe exploded" in health["database"]["detail"]
+    # The row is public: it names the kind of failure, not the exception's text.
+    assert health["database"]["detail"] == "probe failed: RuntimeError"
     assert set(health) == set(registry.PROBES)
 
 

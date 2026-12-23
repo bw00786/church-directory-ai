@@ -38,7 +38,8 @@ def _safe(name: str, fn: Callable[[], dict]) -> dict:
         return fn()
     except Exception as exc:  # noqa: BLE001 - a failing probe is itself a finding
         logger.warning("health probe failed", component=name, error=str(exc))
-        return _component("degraded", f"probe failed: {exc}")
+        # The exception text can hold an address or a path; its type is enough here.
+        return _component("degraded", f"probe failed: {type(exc).__name__}")
 
 
 def _atem() -> dict:
@@ -125,7 +126,9 @@ def _camera_component(cameras: list[dict]) -> dict:
     detail = f"{len(connected)}/{len(cameras)} verified; {len(reachable)}/{len(cameras)} reachable"
     if unchecked:
         detail += f"; {len(unchecked)} need a fresh probe"
-    return _component(status, detail, cameras=cameras)
+    # This row is public: each camera's condition, not its address.
+    public = [{key: value for key, value in camera.items() if key != "host"} for camera in cameras]
+    return _component(status, detail, cameras=public)
 
 
 def _easyworship() -> dict:

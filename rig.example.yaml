@@ -38,6 +38,7 @@ cameras:
     password: "${CAMERA_1_PASSWORD}"
     visca_port: 1240                # VISCA-over-IP
     visca_udp: false                # true = UDP with the Sony header; false = TCP
+    # visca_framing: sony           # UDP only: sony (default) | raw (bare VISCA). Never tried automatically.
     atem_input: 1
     # Where the vision layer gets this camera's frames (docs/vision-capture.md):
     #   auto (default) = the RTSP stream when rtsp_url / CAMERA_1_RTSP_URL is set, else the snapshot
@@ -47,7 +48,8 @@ cameras:
     # rtsp_username: viewer                             # only if the stream needs a login
     # rtsp_password: "${CAMERA_1_RTSP_PASSWORD}"        # never put credentials in rtsp_url
     # snapshot_url: http://192.168.30.31/snapshot.jpg   # still frames (default shown; uses `port` when it is not 80)
-    # snapshot_auth: digest                             # digest (default) | basic | none
+    # snapshot_auth: digest                             # digest (default) | basic | none. Also the control CGI's login;
+    #                                                   # a rejected Digest login is never retried as Basic.
   - id: 2
     name: Rear PTZ (choir / worship team)
     driver: ptzoptics

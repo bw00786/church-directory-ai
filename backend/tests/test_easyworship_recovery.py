@@ -678,3 +678,21 @@ async def test_the_first_position_report_is_not_taken_for_a_confirmation():
     finally:
         await service.stop()
         await server.stop()
+
+
+def test_the_public_camera_row_holds_no_address():
+    row = registry._camera_component(
+        [{"camera_id": 1, "name": "Front", "host": "192.0.2.31", "connected": True, "reachable": True}]
+    )
+
+    assert row["status"] == "ok"
+    assert row["cameras"] == [{"camera_id": 1, "name": "Front", "connected": True, "reachable": True}]
+
+
+def test_a_failing_readiness_probe_does_not_publish_its_error_text():
+    def probe():
+        raise OSError("cannot reach 192.0.2.31:1259")
+
+    row = registry._safe("cameras", probe)
+
+    assert row == {"status": "degraded", "detail": "probe failed: OSError"}
