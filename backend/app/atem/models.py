@@ -55,6 +55,9 @@ class AtemStateModel(BaseModel):
     audio_channels: List[AtemAudioChannelModel] = []
     transition_in_progress: bool
     timestamp: datetime
+    # True when the switcher is not connected: program, preview and inputs are
+    # then the last values the bridge remembers, not what is on air.
+    stale: bool = False
     
     class Config:
         json_schema_extra = {

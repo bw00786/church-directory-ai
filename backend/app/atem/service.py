@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 import contextlib
 from datetime import datetime
+import random
 from typing import Optional
 
 import httpx
@@ -36,6 +37,26 @@ EVENT_CONNECTION_CHANGED = "ATEM_CONNECTION_CHANGED"
 # to be attributed to it (``commanded: true``) rather than to the operator.
 _COMMAND_ATTRIBUTION_SECONDS = 5.0
 
+# What is known about the session with the switcher. The bridge answering
+# HTTP is not the switcher being connected: these keep the two apart.
+SESSION_CONNECTED = "connected"  # the bridge holds a live session with the switcher
+SESSION_HARDWARE_DISCONNECTED = "hardware_disconnected"  # bridge answers; no switcher session
+SESSION_BRIDGE_UNREACHABLE = "bridge_unreachable"  # the bridge itself does not answer
+SESSION_DISCONNECTED = "disconnected"  # not connected; the bridge has not been asked
+SESSION_MOCK = "mock"  # simulated switcher: no hardware is involved
+
+_ERROR_MAX_CHARS = 200
+# Each wait between reconnect attempts is stretched by up to this fraction.
+_RETRY_JITTER = 0.2
+
+
+def _clean_error(text: object) -> str:
+    """A bridge error as one bounded, printable line. The bridge passes on
+    whatever the SDK said, so it is not trusted to be short or tidy."""
+    line = " ".join(str(text or "").split())
+    line = "".join(ch for ch in line if ch.isprintable())
+    return line[:_ERROR_MAX_CHARS] or "connect failed"
+
 
 class AtemService:
     """Service for communicating with ATEM via native bridge."""
@@ -62,6 +83,13 @@ class AtemService:
         self._reconnect_enabled = False
         self._real_seen = False
         self._last_ip: Optional[str] = None
+        # None until the bridge has been tried; then whether it answered HTTP.
+        self._bridge_reachable: Optional[bool] = None
+        # Monotonic time of the last status read from a connected switcher.
+        self._state_at: Optional[float] = None
+        self._bridge_info: dict = {}
+        self._connect_attempts = 0
+        self._next_retry_at: Optional[float] = None
         # Last bridge /connect failure (e.g. "ATEM connect failed: Incompatible
         # ATEM firmware"), surfaced by the troubleshooter; None after success.
         self.last_connect_error: Optional[str] = None
@@ -221,25 +249,31 @@ class AtemService:
         retry_seconds = self._monitor_interval
         while self._reconnect_enabled:
             try:
-                if self._connected and not self.mock:
-                    await self.get_state()
-                needs_connection = not self._connected or (self.mock and self.auto_detect)
-                if needs_connection:
-                    async with self._connection_lock:
-                        await self._connect()
-                recovered = self._connected and not (self.mock and self.auto_detect)
-                delay = self._monitor_interval if recovered else retry_seconds
-                retry_seconds = self._monitor_interval if recovered else min(
-                    retry_seconds * 2, self._retry_max_seconds
-                )
+                recovered = await self._monitor_once()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 self._set_connected(False, "monitor")
                 logger.warning("ATEM monitor connection lost", exc_info=True)
-                delay = retry_seconds
+                recovered = False
+            if recovered:
+                delay = retry_seconds = self._monitor_interval
+                self._next_retry_at = None
+            else:
+                # Stretch each wait a little so retries do not fall into step.
+                delay = retry_seconds * (1.0 + random.random() * _RETRY_JITTER)  # nosec B311
                 retry_seconds = min(retry_seconds * 2, self._retry_max_seconds)
+                self._next_retry_at = asyncio.get_running_loop().time() + delay
             await asyncio.sleep(delay)
+
+    async def _monitor_once(self) -> bool:
+        """Poll, and reconnect if needed. True when a real session is up."""
+        if self._connected and not self.mock:
+            await self.get_state()
+        if not self._connected or (self.mock and self.auto_detect):
+            async with self._connection_lock:
+                await self._connect()
+        return self._connected and not (self.mock and self.auto_detect)
 
     async def connect(self, atem_ip: Optional[str] = None) -> bool:
         async with self._connection_lock:
@@ -251,69 +285,99 @@ class AtemService:
 
     async def _connect(self, atem_ip: Optional[str] = None) -> bool:
         """Connect to ATEM via the bridge.
-        
+
         Args:
             atem_ip: ATEM IP address (default from config)
-            
+
         Returns:
             True if connected, False otherwise.
         """
+        self._connect_attempts += 1
         try:
             ip = atem_ip or self._last_ip or await atem_resolver.resolve()
-
-            if self.auto_detect:
-                real_available = await self._probe_real_bridge()
-                self.mock = not real_available and not self._real_seen
-                if real_available:
-                    self._real_seen = True
-                logger.info(
-                    "ATEM auto-detect probe",
-                    real_bridge_available=real_available,
-                    using_mock=self.mock,
-                )
-
+            await self._choose_backend()
             if self.mock:
                 connected = await self._mock_client.connect(ip)
             else:
-                response = await self._client.post(
-                    f"{self.bridge_url}/connect",
-                    json={"atem_ip": ip}
-                )
-                result = self._json(response)
-                connected = result.get("ok", False)
-                if not connected and atem_ip is None:
-                    # The ATEM changed address (DHCP); rescan the subnets and retry once.
-                    fresh = await atem_resolver.resolve(force=True)
-                    if fresh and fresh != ip:
-                        ip = fresh
-                        response = await self._client.post(
-                            f"{self.bridge_url}/connect",
-                            json={"atem_ip": ip}
-                        )
-                        result = self._json(response)
-                        connected = result.get("ok", False)
-                self.last_connect_error = None if connected else str(result.get("error") or "connect failed")
+                connected, ip = await self._connect_bridge(ip, rescan=atem_ip is None)
 
             if connected and not self.mock:
                 self._last_ip = ip
             # A fresh bridge session may have different capabilities; re-detect.
             self._mic_mute_supported = None
             self._set_connected(connected, "connect")
-
-            if self._connected:
-                # Refresh state
-                self._state = await self.get_state()
-                logger.info("ATEM connected", atem_ip=ip, mock=self.mock)
-            else:
-                logger.warning("Failed to connect to ATEM", atem_ip=ip)
-            
-            return self._connected
+            return await self._confirm_session(ip)
         except Exception as e:
-            logger.error("ATEM connection error", error=str(e))
-            self.last_connect_error = f"bridge unreachable: {type(e).__name__}: {e}"
+            # The exception text can carry the bridge URL; its type is enough.
+            logger.error("ATEM connection error", error=type(e).__name__)
+            problem = "bridge error" if self._bridge_reachable else "bridge unreachable"
+            self.last_connect_error = f"{problem}: {type(e).__name__}"
             self._set_connected(False, "connect")
             return False
-    
+
+    async def _choose_backend(self) -> None:
+        """Auto-detect: use the real bridge when it answers, the mock when it
+        never has. Once a real bridge has been seen the mock is not used
+        again, so an outage is an outage and not a simulated switcher."""
+        if not self.auto_detect:
+            return
+        was_mock = self.mock
+        real_available = await self._probe_real_bridge()
+        self.mock = not real_available and not self._real_seen
+        if real_available:
+            self._real_seen = True
+        if was_mock != self.mock:
+            # Simulated and real state are not comparable: a diff between them
+            # would announce program changes and stream failures that never happened.
+            self._state = None
+            self._state_at = None
+            self._reported_failures.clear()
+            self._expected_stops.clear()
+        logger.info(
+            "ATEM auto-detect probe",
+            real_bridge_available=real_available,
+            using_mock=self.mock,
+        )
+
+    async def _post_connect(self, ip: Optional[str]) -> dict:
+        try:
+            response = await self._client.post(f"{self.bridge_url}/connect", json={"atem_ip": ip})
+        except Exception:
+            self._bridge_reachable = False
+            raise
+        self._bridge_reachable = True
+        return self._json(response)
+
+    async def _connect_bridge(self, ip: Optional[str], *, rescan: bool) -> tuple[bool, Optional[str]]:
+        """Ask the bridge to connect to ``ip``; on failure look for the
+        switcher once more (it takes a new DHCP address when power-cycled)."""
+        result = await self._post_connect(ip)
+        connected = bool(result.get("ok", False))
+        if not connected and rescan:
+            fresh = await atem_resolver.resolve(force=True)
+            if fresh and fresh != ip:
+                ip = fresh
+                result = await self._post_connect(ip)
+                connected = bool(result.get("ok", False))
+        self.last_connect_error = None if connected else _clean_error(result.get("error"))
+        return connected, ip
+
+    async def _confirm_session(self, ip: Optional[str]) -> bool:
+        """The bridge saying "ok" to /connect is not a session: read the
+        status and believe that."""
+        if not self._connected:
+            logger.warning("Failed to connect to ATEM", atem_ip=ip, error=self.last_connect_error)
+            return False
+        state = await self.get_state()
+        if state is not None:
+            self._state = state
+        if not self._connected:
+            self.last_connect_error = "bridge accepted the connect but reports no switcher session"
+            logger.warning("ATEM bridge reports no switcher session", atem_ip=ip)
+            return False
+        logger.info("ATEM connected", atem_ip=ip, mock=self.mock)
+        return True
+
     async def disconnect(self) -> bool:
         self._reconnect_enabled = False
         await self._stop_monitor()
@@ -337,7 +401,7 @@ class AtemService:
             logger.info("ATEM disconnected")
             return True
         except Exception as e:
-            logger.error("ATEM disconnection error", error=str(e))
+            logger.error("ATEM disconnection error", error=type(e).__name__)
             return False
     
     async def is_connected(self) -> bool:
@@ -350,58 +414,135 @@ class AtemService:
     
     async def get_state(self) -> AtemStateModel:
         """Get current ATEM state.
-        
+
         Returns:
-            Current ATEM state.
-            
+            Current ATEM state. When the bridge answers but has no session
+            with the switcher, the state comes back with ``connected=False``
+            and ``stale=True``: its program and preview are the last
+            values the bridge remembers, not what is on air now.
+
         Raises:
             ConnectionError: If not connected to ATEM.
         """
         try:
             if not self._connected:
                 raise ConnectionError("ATEM not connected")
-            
-            if self.mock:
-                data = await self._mock_client.status()
-            else:
-                response = await self._client.get(f"{self.bridge_url}/status")
-                response.raise_for_status()
-                data = response.json()
-            
-            capabilities = data.get("capabilities")
-            if isinstance(capabilities, dict):
-                self._capabilities = capabilities
-                if "audio_mute" in capabilities:
-                    self._mic_mute_supported = bool(capabilities["audio_mute"])
-
-            state = AtemStateModel(
-                connected=data.get("connected", False),
-                program_input=data.get("program_input", 0),
-                preview_input=data.get("preview_input", 1),
-                streaming=data.get("streaming", False),
-                recording=data.get("recording", False),
-                inputs=[
-                    AtemInputModel(**inp) for inp in data.get("inputs", [])
-                ],
-                audio_channels=[
-                    AtemAudioChannelModel(**chan) for chan in data.get("audio_channels", [])
-                ],
-                transition_in_progress=data.get("transition_in_progress", False),
-                timestamp=datetime.now(),
-            )
-            
+            data = await self._read_status()
+            self._note_capabilities(data)
+            state = self._state_from(data)
             self._detect_output_failures(state)
+            if not state.connected and not self.mock:
+                return self._session_lost(state)
             self._emit_state_changes(self._state, state)
             if not self.mock:
                 self._set_connected(state.connected, "poll")
             self._state = state
+            self._state_at = asyncio.get_running_loop().time()
             return state
         except Exception as e:
             if not self.mock:
                 self._set_connected(False, "error")
             self._detect_output_failures(None)
-            logger.error("Error reading ATEM state", error=str(e))
+            logger.error("Error reading ATEM state", error=type(e).__name__)
             raise ConnectionError(f"Failed to read ATEM state: {e}")
+
+    async def _read_status(self) -> dict:
+        if self.mock:
+            return await self._mock_client.status()
+        try:
+            response = await self._client.get(f"{self.bridge_url}/status")
+        except Exception:
+            self._bridge_reachable = False
+            raise
+        self._bridge_reachable = True
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError("unexpected bridge response")
+        return data
+
+    def _note_capabilities(self, data: dict) -> None:
+        capabilities = data.get("capabilities")
+        if isinstance(capabilities, dict):
+            self._capabilities = capabilities
+            if "audio_mute" in capabilities:
+                self._mic_mute_supported = bool(capabilities["audio_mute"])
+        # Optional identity fields a bridge may report about itself.
+        for key in ("bridge_version", "sdk_version", "model", "last_error"):
+            if data.get(key) is not None:
+                self._bridge_info[key] = _clean_error(data[key])
+
+    @staticmethod
+    def _state_from(data: dict) -> AtemStateModel:
+        return AtemStateModel(
+            connected=data.get("connected", False),
+            program_input=data.get("program_input", 0),
+            preview_input=data.get("preview_input", 1),
+            streaming=data.get("streaming", False),
+            recording=data.get("recording", False),
+            inputs=[AtemInputModel(**inp) for inp in data.get("inputs", [])],
+            audio_channels=[
+                AtemAudioChannelModel(**chan) for chan in data.get("audio_channels", [])
+            ],
+            transition_in_progress=data.get("transition_in_progress", False),
+            timestamp=datetime.now(),
+        )
+
+    def _session_lost(self, state: AtemStateModel) -> AtemStateModel:
+        """The bridge answered, and says it has no switcher session.
+
+        What it still reports is a memory. Nothing is announced from it (no
+        PROGRAM_CHANGED), the tally lights are cleared, and the last state
+        read from a connected switcher is kept for comparison on reconnect.
+        """
+        self._set_connected(False, "poll")
+        if self.last_connect_error is None:
+            self.last_connect_error = "the bridge has no session with the switcher"
+        return state.model_copy(
+            update={
+                "stale": True,
+                "transition_in_progress": False,
+                "inputs": [
+                    inp.model_copy(update={"program_tally": False, "preview_tally": False})
+                    for inp in state.inputs
+                ],
+            }
+        )
+
+    def session_state(self) -> str:
+        """One of the ``SESSION_*`` values: what is known about the switcher."""
+        if self.mock:
+            return SESSION_MOCK
+        if self._connected:
+            return SESSION_CONNECTED
+        if self._bridge_reachable is None:
+            return SESSION_DISCONNECTED
+        return SESSION_HARDWARE_DISCONNECTED if self._bridge_reachable else SESSION_BRIDGE_UNREACHABLE
+
+    def status(self) -> dict:
+        """Diagnostics for the authenticated API and the troubleshooter.
+
+        Holds LAN addresses: do not copy it into the public readiness rows.
+        """
+        now = asyncio.get_running_loop().time()
+        retry_at = self._next_retry_at
+        return {
+            "session_state": self.session_state(),
+            "connected": self._connected,
+            "mock": self.mock,
+            "bridge_reachable": self._bridge_reachable,
+            "bridge": dict(self._bridge_info),
+            "capabilities": dict(self._capabilities),
+            "last_connected_ip": self._last_ip,
+            "last_error": self.last_connect_error,
+            # Seconds since program/preview/tally were last read from a
+            # connected switcher; None if they never were.
+            "state_age_seconds": None if self._state_at is None else round(now - self._state_at, 1),
+            "state_fresh": self._connected and self._state_at is not None,
+            "connect_attempts": self._connect_attempts,
+            "next_retry_in": None if retry_at is None else round(max(0.0, retry_at - now), 1),
+            "resolver": atem_resolver.describe(),
+        }
 
     def _detect_output_failures(self, state: Optional[AtemStateModel]) -> None:
         for output, event in (("streaming", "STREAM_FAILURE"), ("recording", "RECORDING_FAILURE")):
@@ -638,24 +779,7 @@ class AtemService:
             if self.mock:
                 result = await self._mock_client.set_mic_muted(mic_id, muted)
             else:
-                if self._mic_mute_supported is False:
-                    raise AtemFeatureUnsupported(
-                        "ATEM bridge does not support mic mute (no /audio/{id}/mute endpoint)"
-                    )
-                response = await self._client.post(
-                    f"{self.bridge_url}/audio/{mic_id}/mute",
-                    json={"muted": muted},
-                )
-                if response.status_code in (404, 405, 501):
-                    # The C++ bridge has no audio endpoints yet; remember and fail clearly.
-                    self._mic_mute_supported = False
-                    raise AtemFeatureUnsupported(
-                        f"ATEM bridge does not support mic mute (HTTP {response.status_code} "
-                        f"from /audio/{mic_id}/mute)"
-                    )
-                result = self._json(response)
-                if result.get("ok", False):
-                    self._mic_mute_supported = True
+                result = await self._bridge_mic_mute(mic_id, muted)
 
             if not result.get("ok", False):
                 raise ValueError(result.get("error", "Failed to set mic mute"))
@@ -666,6 +790,27 @@ class AtemService:
         except Exception as e:
             logger.error("Error setting mic mute", mic_id=mic_id, error=str(e))
             raise
+
+    async def _bridge_mic_mute(self, mic_id: int, muted: bool) -> dict:
+        if self._mic_mute_supported is False:
+            raise AtemFeatureUnsupported(
+                "ATEM bridge does not support mic mute (no /audio/{id}/mute endpoint)"
+            )
+        response = await self._client.post(
+            f"{self.bridge_url}/audio/{mic_id}/mute",
+            json={"muted": muted},
+        )
+        if response.status_code in (404, 405, 501):
+            # The C++ bridge has no audio endpoints yet; remember and fail clearly.
+            self._mic_mute_supported = False
+            raise AtemFeatureUnsupported(
+                f"ATEM bridge does not support mic mute (HTTP {response.status_code} "
+                f"from /audio/{mic_id}/mute)"
+            )
+        result = self._json(response)
+        if result.get("ok", False):
+            self._mic_mute_supported = True
+        return result
 
     async def get_stream_telemetry(self) -> dict:
         """Read-only RTMP telemetry (bridge ``GET /stream/diagnostics``).

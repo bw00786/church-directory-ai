@@ -68,6 +68,9 @@ class ServiceContext:
     current_camera_role: Optional[str] = None
     current_atem_program: Optional[int] = None
     current_atem_preview: Optional[int] = None
+    # False while the switcher's control link is down: program and preview are
+    # then the last values seen, not what is on air now.
+    atem_state_current: bool = True
     current_easyworship_item: Optional[str] = None
     current_easyworship_slide: Optional[int] = None
     current_easyworship_pres_no: Optional[int] = None
@@ -289,6 +292,16 @@ class ServiceContext:
             self._touch()
         return changed
 
+    def set_atem_link(self, connected: bool) -> bool:
+        """Say whether program/preview are being read from the switcher. They
+        are kept when the link drops (the camera on air is still on air), but
+        marked as last known."""
+        if self.atem_state_current == bool(connected):
+            return False
+        self.atem_state_current = bool(connected)
+        self._touch()
+        return True
+
     def set_preview(self, atem_input: Optional[int]) -> bool:
         value = int(atem_input) if atem_input is not None else None
         if value == self.current_atem_preview:
@@ -436,6 +449,7 @@ class ServiceContext:
             "camera_role": self.current_camera_role,
             "atem_program": self.current_atem_program,
             "atem_preview": self.current_atem_preview,
+            "atem_state_current": self.atem_state_current,
             "easyworship_item": self.current_easyworship_item,
             "easyworship_slide": self.current_easyworship_slide,
             "seconds_in_state": round(self.seconds_in_state(), 1),

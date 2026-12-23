@@ -29,6 +29,9 @@ interface AtemState {
   inputs: AtemInput[]
   audio_channels: AtemAudioChannel[]
   transition_in_progress: boolean
+  // True when the state comes from the simulated switcher, not hardware.
+  mock?: boolean
+  session_state?: string
 }
 
 export function useAtem() {

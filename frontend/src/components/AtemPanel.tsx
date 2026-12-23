@@ -29,6 +29,19 @@ import { useAtem } from '@/hooks/useAtem'
 // has loaded or if the ATEM only reports fewer configured inputs.
 const CAMERA_SLOT_COUNT = 4
 
+type Connection = { connected?: boolean; mock?: boolean } | null
+
+// The simulated switcher is never shown as a live connection.
+function connectionLabel(state: Connection): string {
+  if (!state?.connected) return 'DISCONNECTED'
+  return state.mock ? 'MOCK (SIMULATED)' : 'CONNECTED'
+}
+
+function connectionColor(state: Connection): 'success' | 'warning' | 'default' {
+  if (!state?.connected) return 'default'
+  return state.mock ? 'warning' : 'success'
+}
+
 export function AtemPanel() {
   const { state, loading, error, setProgram, setPreview, performCut, performAuto, undoProgram, setStreaming, setRecording, setMicMuted } =
     useAtem()
@@ -44,8 +57,8 @@ export function AtemPanel() {
         titleTypographyProps={{ variant: 'subtitle2' }}
         action={
           <Chip
-            label={state?.connected ? 'CONNECTED' : 'DISCONNECTED'}
-            color={state?.connected ? 'success' : 'default'}
+            label={connectionLabel(state)}
+            color={connectionColor(state)}
             size="small"
             sx={{ mt: 1, mr: 1 }}
           />

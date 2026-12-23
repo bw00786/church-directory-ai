@@ -295,9 +295,11 @@ def render_plan_cursor(snapshot: dict, plan_elements: Sequence[Any]) -> list[str
 def render_on_air(snapshot: dict) -> list[str]:
     program = snapshot.get("atem_program")
     preview = snapshot.get("atem_preview")
+    # A dropped control link leaves the last values seen, which may be old.
+    age = "" if snapshot.get("atem_state_current", True) else " (last known; ATEM link is down)"
     lines = [
-        f"ATEM program input: {program if program is not None else 'unknown'}",
-        f"ATEM preview input: {preview if preview is not None else 'unknown'}",
+        f"ATEM program input: {program if program is not None else 'unknown'}{age}",
+        f"ATEM preview input: {preview if preview is not None else 'unknown'}{age}",
         f"Camera role on air: {snapshot.get('camera_role') or 'unknown'}",
         f"EasyWorship item: {snapshot.get('easyworship_item') or 'unknown'}",
     ]

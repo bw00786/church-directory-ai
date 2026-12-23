@@ -190,8 +190,13 @@ class ContextSync:
 
         atem = get_atem_service_instance()
         if not await atem.is_connected():
+            service_context.set_atem_link(False)
             return False
         state = await atem.get_state()
+        if not getattr(state, "connected", True):
+            service_context.set_atem_link(False)
+            return False
+        service_context.set_atem_link(True)
         program = getattr(state, "program_input", None)
         if program is not None and int(program) > 0:
             self._apply_program(int(program))
@@ -284,9 +289,13 @@ class ContextSync:
             service_context.set_preview(int(preview))
 
     def _on_atem_connection(self, payload: dict) -> None:
-        # The ATEM's state is re-read on the next poll; nothing to mirror here
-        # except that a lost connection means program/preview are now unknown.
-        if payload.get("connected") is False and payload.get("previous") is True:
+        # Program/preview are kept when the link drops, because the camera
+        # that was on air still is, but they are marked as last known until
+        # the switcher is read again.
+        connected = payload.get("connected")
+        if connected is None:
+            return
+        if service_context.set_atem_link(bool(connected)) and not connected:
             logger.info("Context sync: ATEM disconnected; program/preview kept as last known")
 
     def _on_easyworship_state(self, payload: dict) -> None:

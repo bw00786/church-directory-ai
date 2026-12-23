@@ -49,7 +49,16 @@ def _atem() -> dict:
     mock = bool(getattr(service, "mock", False))
     if connected:
         return _component("mock" if mock else "ok", "connected", mock=mock)
-    return _component("down", "not connected", mock=mock)
+    # Why not, without addresses or error text: this row is public.
+    session = getattr(service, "session_state", None)
+    detail = _ATEM_DOWN.get(session() if callable(session) else None, "not connected")
+    return _component("down", detail, mock=mock)
+
+
+_ATEM_DOWN = {
+    "bridge_unreachable": "not connected: ATEM bridge not answering",
+    "hardware_disconnected": "not connected: bridge running, no switcher session",
+}
 
 
 def _livestream() -> dict:
