@@ -8,6 +8,14 @@ role's ROI centre, and ``frame_health`` (black via mean luma, frozen via an
 average hash). Results are published as ``VisionObservation``s into
 ``ServiceContext`` for the LLM and used by PTZ verification.
 
+Only a *fresh* frame is evidence. A frame older than ``VISION_STALL_SECONDS``
+is not analysed: the observation reports ``no_frame`` with ``stale=True``, so
+a camera that stopped delivering reads as "no evidence", never as an empty
+stage. Each observation carries the sequence and age of the frame it came
+from. When a tick finds the frame it already analysed (same sequence) it
+reuses that result: the detector is not re-run, and a frame is only called
+``frozen`` when a *new* frame has the same picture as the one before it.
+
 The detector is CPU-heavy (hundreds of ms per frame on HOG/YOLO-n), so it runs
 on the dedicated ``detector`` thread pool (``app.vision.executors``) rather
 than inline on the event loop, and within one tick it runs **once per frame
@@ -207,6 +215,8 @@ class PerceptionLoop:
         self._task: Optional[asyncio.Task] = None
         self._running = False
         self._hashes: Dict[str, object] = {}   # frame tag -> last average hash
+        self._analysed: Dict[str, tuple] = {}  # frame tag -> (sequence, result) last analysed
+        self._frame_meta: Dict[str, dict] = {}  # frame tag -> capture meta of this tick's frame
         self.detector: Optional[PersonDetector] = None
         self._roles: List[Tuple[str, str, tuple]] = []
         self.last_tick_detector_calls = 0      # detector runs in the latest tick
@@ -254,14 +264,31 @@ class PerceptionLoop:
         hit = cache.get(tag)
         if hit is not None:
             return hit
-        frame, _ = frame_capture.get_frame(tag)
+        frame, meta = frame_capture.get_fresh_frame(tag)
+        self._frame_meta[tag] = meta or {}
+        sequence = self._frame_meta[tag].get("sequence")
+        previous = self._analysed.get(tag)
+        if frame is not None and sequence is not None and previous is not None and previous[0] == sequence:
+            cache[tag] = previous[1]  # the frame analysed last tick: nothing new to learn
+            return cache[tag]
         health, self._hashes[tag] = frame_health(frame, self._hashes.get(tag))
         detections: List[Detection] = []
         if needs_detection(health, self.detector):
             detections = await run_in("detector", self.detector.detect, frame)
             self.last_tick_detector_calls += 1
         cache[tag] = (health, detections)
+        self._analysed[tag] = (sequence, cache[tag])
         return cache[tag]
+
+    def _observation(self, tag: str, health: str, detections: List[Detection], roi) -> VisionObservation:
+        """The observation for ``tag`` with the provenance of its frame."""
+        meta = self._frame_meta.get(tag, {})
+        obs = observation_from(health, detections, roi)
+        obs.input = tag
+        obs.frame_sequence = meta.get("sequence")
+        obs.frame_age = meta.get("age")
+        obs.stale = bool(meta.get("stale"))
+        return obs
 
     async def tick_once(self) -> None:
         """One perception pass over the program input and every configured
@@ -272,14 +299,11 @@ class PerceptionLoop:
 
         # Program-output health (no ROI; whole-frame occupancy).
         health, detections = await self._frame_result("program", cache)
-        obs = observation_from(health, detections, (0.0, 0.0, 1.0, 1.0))
-        obs.input = "program"
-        service_context.record_vision(obs)
+        service_context.record_vision(self._observation("program", health, detections, (0.0, 0.0, 1.0, 1.0)))
 
         for role, tag, roi in self._roles:
             health, detections = await self._frame_result(tag, cache)
-            obs = observation_from(health, detections, roi)
-            obs.input = tag
+            obs = self._observation(tag, health, detections, roi)
             obs.role = role
             obs.camera_id = getattr(settings, f"camera_role_{role}_camera", None)
             service_context.record_vision(obs)

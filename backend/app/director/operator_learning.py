@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 from app.config import settings
+from app.director.json_backed import LoadOnceJson
 from app.easyworship.slide_verification import fuzzy_ratio, normalize
 from app.events.bus import event_bus
 from app.logging_config import get_logger
@@ -63,8 +64,11 @@ def _similar(a: str, b: str) -> float:
     return matcher.ratio()
 
 
-class OperatorAdvanceHistory:
+class OperatorAdvanceHistory(LoadOnceJson):
     """Operator advance samples per slide text, persisted as JSON."""
+
+    _entries_key = "slides"
+    _load_failure = "Could not read operator advance history"
 
     def __init__(self, path: Optional[str] = None) -> None:
         self._path = Path(path or settings.operator_learning_file)
@@ -73,23 +77,13 @@ class OperatorAdvanceHistory:
         self._loaded = False
         self._lock = threading.Lock()
 
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
-            return
-        self._loaded = True
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            for entry in raw.get("slides", []):
-                text = str(entry["text"])
-                self._entries[normalize(text)] = {
-                    "text": text,
-                    "labels": [str(x) for x in entry.get("labels", [])],
-                    "samples": [dict(s) for s in entry.get("samples", [])],
-                }
-        except (OSError, ValueError, KeyError, TypeError):
-            logger.warning("Could not read operator advance history", path=str(self._path), exc_info=True)
+    def _load_entry(self, entry: dict) -> None:
+        text = str(entry["text"])
+        self._entries[normalize(text)] = {
+            "text": text,
+            "labels": [str(x) for x in entry.get("labels", [])],
+            "samples": [dict(s) for s in entry.get("samples", [])],
+        }
 
     def _save(self) -> None:
         try:
@@ -317,22 +311,26 @@ class OperatorAdvanceRecorder:
             return None
 
         if key is not None:
-            if cur.key is None:
-                # EasyWorship read-back just became available: adopt it, no advance.
-                cur.key, cur.pres_no, cur.slide_no = key, state.pres_no, state.slide_no
-                cur.label = cur.label or self._item_label(state.pres_no)
-            elif key != cur.key:
-                new = self._new_slide(state, key, now, stale_text=cur.text)
-                record = await self._on_advance(cur, new, now)
-                self._current = new
-                self._apply_ocr(ocr_text, now)
-                return record
-            self._apply_ocr(ocr_text, now)
-            return None
+            return await self._observe_position(cur, state, key, ocr_text, now)
+        return await self._observe_screen(cur, ocr_text, now)
 
-        # No EasyWorship read-back: the screen itself is the only evidence.
-        if cur.key is not None:
-            cur.key = None
+    async def _observe_position(self, cur: _Slide, state, key: tuple, ocr_text: Optional[str], now: float) -> Optional[dict]:
+        """EasyWorship read-back is available: its position decides."""
+        record = None
+        if cur.key is None:
+            # EasyWorship read-back just became available: adopt it, no advance.
+            cur.key, cur.pres_no, cur.slide_no = key, state.pres_no, state.slide_no
+            cur.label = cur.label or self._item_label(state.pres_no)
+        elif key != cur.key:
+            new = self._new_slide(state, key, now, stale_text=cur.text)
+            record = await self._on_advance(cur, new, now)
+            self._current = new
+        self._apply_ocr(ocr_text, now)
+        return record
+
+    async def _observe_screen(self, cur: _Slide, ocr_text: Optional[str], now: float) -> Optional[dict]:
+        """No EasyWorship read-back: the screen itself is the only evidence."""
+        cur.key = None
         if not ocr_text:
             return None
         if not cur.text:
@@ -385,9 +383,7 @@ class OperatorAdvanceRecorder:
     async def _on_advance(self, prev: _Slide, new: _Slide, at: float) -> Optional[dict]:
         if self._commanded_recently():
             return None  # the app (AI director or cue sheet) moved it, not the operator
-        same_item = prev.pres_no is None or new.pres_no is None or prev.pres_no == new.pres_no
-        forward = prev.slide_no is None or new.slide_no is None or new.slide_no > prev.slide_no
-        kind = "item" if not same_item else ("slide" if forward else "back")
+        kind = _advance_kind(prev, new)
         tail, role, delay = self._heard_before(at)
         from_text = prev.text or self._known_slide_text(prev.label, prev.slide_no)
         record = {
@@ -406,20 +402,25 @@ class OperatorAdvanceRecorder:
         if kind == "slide" and from_text:
             sample = {k: record[k] for k in ("at", "label", "from_slide", "dwell", "delay", "role", "tail")}
             await asyncio.to_thread(self.history.record, from_text, sample)
-        if settings.operator_learning_memory:
-            try:
-                await asyncio.to_thread(
-                    self._record_memory, MEMORY_CATEGORY, describe(record),
-                    f"easyworship:{prev.label}" if prev.label else "easyworship",
-                )
-            except Exception:
-                logger.warning("Could not record operator advance to production memory", exc_info=True)
+        await self._remember(record, prev.label)
         self._recorded += 1
         self._last = record
         event_bus.publish({"event": "OPERATOR_SLIDE_ADVANCE", "payload": record})
         logger.info("Operator slide advance recorded", kind=kind, label=prev.label,
                     from_slide=prev.slide_no, to_slide=new.slide_no, dwell=record["dwell"])
         return record
+
+    async def _remember(self, record: dict, label: Optional[str]) -> None:
+        """Write the advance to production memory, when that is switched on."""
+        if not settings.operator_learning_memory:
+            return
+        try:
+            await asyncio.to_thread(
+                self._record_memory, MEMORY_CATEGORY, describe(record),
+                f"easyworship:{label}" if label else "easyworship",
+            )
+        except Exception:
+            logger.warning("Could not record operator advance to production memory", exc_info=True)
 
     # -- lifecycle -------------------------------------------------------------
     async def start(self) -> None:
@@ -473,24 +474,40 @@ class OperatorAdvanceRecorder:
         }
 
 
+def _advance_kind(prev: _Slide, new: _Slide) -> str:
+    """``item`` for a move to another schedule item, else ``slide`` or ``back``."""
+    same_item = prev.pres_no is None or new.pres_no is None or prev.pres_no == new.pres_no
+    if not same_item:
+        return "item"
+    forward = prev.slide_no is None or new.slide_no is None or new.slide_no > prev.slide_no
+    return "slide" if forward else "back"
+
+
 def describe(record: dict) -> str:
     """One readable line for production memory (what the AI director retrieves)."""
-    where = f" in {record['label']}" if record.get("label") else ""
-    if record["kind"] == "item":
-        text = f"Operator moved from {record.get('label') or 'an item'} to {record.get('to_label') or 'the next item'}"
-    elif record["kind"] == "back":
-        text = f"Operator went back a slide{where}"
-    else:
-        moved = (f" from slide {record['from_slide']} to {record['to_slide']}"
-                 if record.get("from_slide") and record.get("to_slide") else "")
-        text = f"Operator advanced the slide{where}{moved}"
-    text += f" after {record['dwell']:.0f}s"
-    if record.get("tail"):
-        text += f"; last heard ({record.get('role') or 'unknown'}): \"{record['tail']}\""
-        if record.get("delay") is not None:
-            text += f", {record['delay']:.1f}s before the click"
+    text = f"{_describe_move(record)} after {record['dwell']:.0f}s{_describe_heard(record)}"
     if record.get("slide_text"):
         text += f"; slide: \"{record['slide_text'][:160]}\""
+    return text
+
+
+def _describe_move(record: dict) -> str:
+    where = f" in {record['label']}" if record.get("label") else ""
+    if record["kind"] == "item":
+        return f"Operator moved from {record.get('label') or 'an item'} to {record.get('to_label') or 'the next item'}"
+    if record["kind"] == "back":
+        return f"Operator went back a slide{where}"
+    both = record.get("from_slide") and record.get("to_slide")
+    moved = f" from slide {record['from_slide']} to {record['to_slide']}" if both else ""
+    return f"Operator advanced the slide{where}{moved}"
+
+
+def _describe_heard(record: dict) -> str:
+    if not record.get("tail"):
+        return ""
+    text = f"; last heard ({record.get('role') or 'unknown'}): \"{record['tail']}\""
+    if record.get("delay") is not None:
+        text += f", {record['delay']:.1f}s before the click"
     return text
 
 

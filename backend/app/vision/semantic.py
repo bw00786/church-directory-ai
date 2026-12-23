@@ -69,7 +69,7 @@ class SemanticVision:
         if not self._rate_ok():
             return {"available": False, "reason": "rate_limited"}
 
-        frame, _ = frame_capture.get_frame("program")
+        frame, _ = frame_capture.get_fresh_frame("program")
         image_b64 = self._encode(frame)
         if image_b64 is None:
             return {"available": False, "reason": "no_frame"}

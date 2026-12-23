@@ -25,6 +25,8 @@ church:
 # ATEM input the camera's SDI/HDMI feeds; two cameras may not share one.
 # `password` may be a literal or an environment reference "${VAR}" that is
 # resolved when the camera connects and never echoed back by GET /api/rig.
+# The variable must be set in the backend's process environment (a name that
+# exists only in .env is not seen); an unset one is reported, not sent empty.
 # Changing this section needs a backend restart (cameras connect at startup).
 cameras:
   - id: 1
@@ -37,8 +39,15 @@ cameras:
     visca_port: 1240                # VISCA-over-IP
     visca_udp: false                # true = UDP with the Sony header; false = TCP
     atem_input: 1
-    # snapshot_url: http://192.168.30.31/snapshot.jpg   # vision layer still frames (default shown)
-    # rtsp_url: rtsp://192.168.30.31:554/1              # informational
+    # Where the vision layer gets this camera's frames (docs/vision-capture.md):
+    #   auto (default) = the RTSP stream when rtsp_url / CAMERA_1_RTSP_URL is set, else the snapshot
+    #   rtsp | snapshot | disabled. There is no automatic fallback from rtsp to snapshot.
+    # vision_source: rtsp
+    # rtsp_url: rtsp://192.168.30.31:554/2              # the low-resolution substream
+    # rtsp_username: viewer                             # only if the stream needs a login
+    # rtsp_password: "${CAMERA_1_RTSP_PASSWORD}"        # never put credentials in rtsp_url
+    # snapshot_url: http://192.168.30.31/snapshot.jpg   # still frames (default shown; uses `port` when it is not 80)
+    # snapshot_auth: digest                             # digest (default) | basic | none
   - id: 2
     name: Rear PTZ (choir / worship team)
     driver: ptzoptics

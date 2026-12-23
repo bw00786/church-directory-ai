@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any
+from typing import Any, Optional
 
 from app.config import settings
 from app.cameras.service import camera_service
@@ -22,6 +22,19 @@ from .aggregator import EventAggregator
 from .audio import MockAudioProvider
 from .recommendation import RecommendationEngine
 from .models import CameraQuality, PersonTrack, VisionEventType
+
+
+LEGACY_CAMERA_IDS = (1, 2, 3, 4)  # cameras with a CAMERA_<n>_RTSP_URL setting
+
+
+def _audio_payload(observation: Any) -> Optional[dict[str, Any]]:
+    if not observation:
+        return None
+    return {
+        "channel": observation.channel,
+        "active": observation.active,
+        "confidence": observation.confidence,
+    }
 
 
 class VisionManager:
@@ -68,14 +81,10 @@ class VisionManager:
 
     def _build_sources(self) -> list[VideoSource]:
         sources: list[VideoSource] = []
-        if self.settings.camera_1_rtsp_url:
-            sources.append(RTSPSource(1, self.settings.camera_1_rtsp_url))
-        if self.settings.camera_2_rtsp_url:
-            sources.append(RTSPSource(2, self.settings.camera_2_rtsp_url))
-        if self.settings.camera_3_rtsp_url:
-            sources.append(RTSPSource(3, self.settings.camera_3_rtsp_url))
-        if self.settings.camera_4_rtsp_url:
-            sources.append(RTSPSource(4, self.settings.camera_4_rtsp_url))
+        for camera_id in LEGACY_CAMERA_IDS:
+            url = self._stream_url(camera_id)
+            if url:
+                sources.append(RTSPSource(camera_id, url, sample_hz=self.settings.vision_fps))
 
         # Synthetic test patterns only on explicit opt-in (VISION_TEST_PATTERN=true,
         # dev/tests). Without a real camera the manager has nothing to look at
@@ -87,16 +96,33 @@ class VisionManager:
 
         return sources
 
+    def _stream_url(self, camera_id: int) -> str | None:
+        """The URL this manager reads for ``camera_id``, or None.
+
+        The manager runs only for cameras with ``CAMERA_<n>_RTSP_URL``. When
+        the rig profile also lists the camera, the rig's URL and stream
+        credentials are used, so this manager and the camera's named vision
+        input ask the stream registry for the same stream and share one
+        capture; a camera whose ``vision_source`` is ``disabled`` is skipped.
+        """
+        configured = self.settings.rtsp_url(camera_id)
+        if not configured:
+            return None
+        try:
+            from app.rig import rig
+
+            camera = rig().camera(camera_id)
+        except Exception:  # noqa: BLE001 - an invalid rig.yaml is reported at startup
+            return configured
+        if camera is None:
+            return configured
+        if camera.source_mode() == "disabled":
+            return None
+        return camera.stream_url_with_credentials() or configured
+
     def has_real_camera_source(self) -> bool:
         """True if any real (RTSP) camera URL is configured, vs. test-pattern only."""
-        return any(
-            [
-                self.settings.camera_1_rtsp_url,
-                self.settings.camera_2_rtsp_url,
-                self.settings.camera_3_rtsp_url,
-                self.settings.camera_4_rtsp_url,
-            ]
-        )
+        return any(self.settings.rtsp_url(camera_id) for camera_id in LEGACY_CAMERA_IDS)
 
     def uses_test_pattern(self) -> bool:
         return any(isinstance(source, TestPatternSource) for source in self.sources)
@@ -150,6 +176,90 @@ class VisionManager:
                 await self._process_frame(frame, metadata)
             await asyncio.sleep(0.05)
 
+    def _identify_tracks(self, frame: Any, stable_tracks: list, camera_id: int) -> list[dict[str, Any]]:
+        """Identity matches for the active tracks of one frame; drops the
+        face-crop history of tracks that are no longer active."""
+        matches: list[dict[str, Any]] = []
+        active_history_keys: set[tuple[int, int]] = set()
+        for track in stable_tracks:
+            if not track.active:
+                continue
+            active_history_keys.add((camera_id, track.person_id))
+            match = self._identify_track(frame, track, camera_id)
+            if match is not None:
+                matches.append(match)
+        stale_keys = [key for key in self._face_crop_history if key[0] == camera_id and key not in active_history_keys]
+        for key in stale_keys:
+            del self._face_crop_history[key]
+        return matches
+
+    def _identify_track(self, frame: Any, track: Any, camera_id: int) -> Optional[dict[str, Any]]:
+        history_key = (camera_id, track.person_id)
+        prior_crops = self._face_crop_history.get(history_key, [])
+        try:
+            match = identity_service.identify_face(
+                frame, track.bbox, source=f"camera_{camera_id}", liveness_crop_history=prior_crops
+            )
+        except Exception:
+            match = None
+        self._remember_face_crop(frame, track, history_key)
+        if match is None:
+            return None
+        event_bus.publish({
+            "event": "IDENTITY_MATCHED",
+            "payload": {"camera_id": camera_id, **match},
+        })
+        self._learn_role_preset(match, camera_id)
+        return match
+
+    def _remember_face_crop(self, frame: Any, track: Any, history_key: tuple[int, int]) -> None:
+        """Keep the most recent few face crops of a track (used for liveness)."""
+        try:
+            history = self._face_crop_history.setdefault(history_key, [])
+            history.append(identity_service.face_embedder.gray_crop(frame, track.bbox))
+            del history[:-5]
+        except Exception:  # nosec B110 - a crop that cannot be taken is skipped; the next frame retries
+            pass
+
+    def _learn_role_preset(self, match: dict[str, Any], camera_id: int) -> None:
+        role = match.get("role")
+        current_preset = camera_service.get_current_preset(camera_id)
+        if role and current_preset is not None and match.get("live", True):
+            try:
+                identity_service.record_role_preset_observation(role, camera_id, current_preset)
+            except Exception:  # nosec B110 - learning is best-effort; never block the vision loop
+                pass
+
+    def _publish_recommendation(self, recommendation: Any) -> None:
+        recommendation_payload = {
+            "recommended_camera": recommendation.recommended_camera,
+            "score": recommendation.score,
+            "reason": recommendation.reason,
+            "current_program": self.current_program,
+        }
+        self.recommendations.append(recommendation_payload)
+        event_bus.publish({
+            "event": "VISION_RECOMMENDATION",
+            "payload": recommendation_payload,
+        })
+
+        policy_allowed, policy_reason = self.policy_engine.can_action_execute(
+            Permission.SWITCH_CAMERA.value,
+            actor="ai",
+            confidence=recommendation.score,
+        )
+        policy_decision = {
+            **recommendation_payload,
+            "policy_allowed": policy_allowed,
+            "policy_reason": policy_reason,
+            "timestamp": time.time(),
+        }
+        self.policy_decisions.append(policy_decision)
+        event_bus.publish({
+            "event": "VISION_POLICY_DECISION",
+            "payload": policy_decision,
+        })
+
     async def _process_frame(self, frame: Any, metadata: Any) -> None:
         timestamp = metadata.timestamp
         camera_id = metadata.camera_id
@@ -170,47 +280,7 @@ class VisionManager:
 
         stable_tracks = self.tracker.update(person_result.objects, timestamp, camera_id)
 
-        identity_matches: list[dict[str, Any]] = []
-        active_history_keys: set[tuple[int, int]] = set()
-        for track in stable_tracks:
-            if not track.active:
-                continue
-            history_key = (camera_id, track.person_id)
-            active_history_keys.add(history_key)
-            prior_crops = self._face_crop_history.get(history_key, [])
-
-            try:
-                match = identity_service.identify_face(
-                    frame, track.bbox, source=f"camera_{camera_id}", liveness_crop_history=prior_crops
-                )
-            except Exception:
-                match = None
-
-            try:
-                history = self._face_crop_history.setdefault(history_key, [])
-                history.append(identity_service.face_embedder.gray_crop(frame, track.bbox))
-                del history[:-5]  # keep only the most recent few frames
-            except Exception:
-                pass
-
-            if match is not None:
-                identity_matches.append(match)
-                event_bus.publish({
-                    "event": "IDENTITY_MATCHED",
-                    "payload": {"camera_id": camera_id, **match},
-                })
-                role = match.get("role")
-                current_preset = camera_service.get_current_preset(camera_id)
-                if role and current_preset is not None and match.get("live", True):
-                    try:
-                        identity_service.record_role_preset_observation(role, camera_id, current_preset)
-                    except Exception:
-                        pass  # learning is best-effort; never block the vision loop
-
-        # Drop face-crop history for tracks that are no longer active.
-        stale_keys = [key for key in self._face_crop_history if key[0] == camera_id and key not in active_history_keys]
-        for key in stale_keys:
-            del self._face_crop_history[key]
+        identity_matches = self._identify_tracks(frame, stable_tracks, camera_id)
 
         self.latest_tracks[camera_id] = [
             {
@@ -264,37 +334,7 @@ class VisionManager:
             reason_hint="Best speaker composition",
         )
         if recommendation.triggered:
-            recommendation_payload = {
-                "recommended_camera": recommendation.recommended_camera,
-                "score": recommendation.score,
-                "reason": recommendation.reason,
-                "current_program": self.current_program,
-            }
-            self.recommendations.append(recommendation_payload)
-            event_bus.publish({
-                "event": "VISION_RECOMMENDATION",
-                "payload": recommendation_payload,
-            })
-
-            policy_allowed, policy_reason = self.policy_engine.can_action_execute(
-                Permission.SWITCH_CAMERA.value,
-                actor="ai",
-                confidence=recommendation.score,
-            )
-            policy_decision = {
-                "recommended_camera": recommendation.recommended_camera,
-                "score": recommendation.score,
-                "reason": recommendation.reason,
-                "current_program": self.current_program,
-                "policy_allowed": policy_allowed,
-                "policy_reason": policy_reason,
-                "timestamp": time.time(),
-            }
-            self.policy_decisions.append(policy_decision)
-            event_bus.publish({
-                "event": "VISION_POLICY_DECISION",
-                "payload": policy_decision,
-            })
+            self._publish_recommendation(recommendation)
 
         event_bus.publish({
             "event": "VISION_OBSERVATION",
@@ -305,11 +345,7 @@ class VisionManager:
                 "shot": quality.shot,
                 "confidence": 1.0,
                 "identities": identity_matches,
-                "audio": {
-                    "channel": audio_observation.channel if audio_observation else None,
-                    "active": audio_observation.active if audio_observation else False,
-                    "confidence": audio_observation.confidence if audio_observation else 0.0,
-                } if audio_observation else None,
+                "audio": _audio_payload(audio_observation),
             },
         })
 

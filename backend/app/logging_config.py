@@ -43,6 +43,11 @@ def setup_logging(log_format: str = "json", log_level: str = "INFO") -> None:
         stream=sys.stdout,
         level=level,
     )
+    # httpx logs every request line at INFO, URL included. A device URL can
+    # carry a login in its query string, and a camera polled once a second
+    # would fill the log, so the HTTP clients only report problems.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(max(level, logging.WARNING))
 
 
 def get_logger(name: str) -> structlog.BoundLogger:

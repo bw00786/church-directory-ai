@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -14,8 +14,33 @@ from pydantic_settings import BaseSettings
 OTHER_SUBSYSTEM_PREFIXES = (
     "voice_", "tts_", "anthropic_", "face_", "liveness_", "unknown_speaker_",
     "min_role_preset_", "enable_audio_capture", "audio_capture_", "vite_",
-    "camera_1_rtsp", "camera_2_rtsp", "camera_3_rtsp", "vision_test_pattern",
+    "camera_1_rtsp", "camera_2_rtsp", "camera_3_rtsp", "camera_4_rtsp", "vision_test_pattern",
 )
+
+
+# Optional settings whose value in .env was only a comment (see blank_to_none).
+comment_only_settings: set[str] = set()
+
+
+def blank_to_none(value, field_name: str = ""):
+    """Normalise an optional device / path / URL setting: blank is absent.
+
+    python-dotenv keeps an inline comment as the value when nothing precedes
+    it (``VISION_PROGRAM_DEVICE=      # cv2 device index``  ->  the literal
+    text ``# cv2 device index``), which the capture layer then tried to open
+    as a device name. For the few optional fields this is applied to, a value
+    that is empty or starts with ``#`` means "not configured". It is field
+    specific on purpose: secrets and URLs elsewhere may legitimately contain
+    ``#`` and are never touched.
+    """
+    if value is None or not isinstance(value, str):
+        return value
+    text = value.strip()
+    if text.startswith("#"):
+        if field_name:
+            comment_only_settings.add(field_name.upper())
+        return None
+    return text or None
 
 
 def unknown_dotenv_keys(values: dict, known_fields: set[str]) -> list[str]:
@@ -544,10 +569,22 @@ class Settings(BaseSettings):
     # Vision observation & PTZ verification layer (WO-VISION-1). Gated by
     # vision_enabled (VISION_ENABLED); byte-identical to pre-WO when off.
     vision_detector: str = "auto"          # auto | yolo | opencv_hog
-    vision_snapshot_hz: float = 1.0        # PTZOptics snapshot poll rate
-    vision_ring_minutes: int = 10          # diagnostic frame ring buffer (memory)
-    vision_min_fps: float = 0.2            # below this -> degradation event
-    vision_stall_seconds: float = 3.0      # per-input no-frame stall threshold
+    # Sampling rate of every named vision input: how often perception gets a
+    # frame. For a snapshot camera it is the HTTP poll rate; for an RTSP camera
+    # the stream is drained at its native rate and sampled at this rate.
+    vision_snapshot_hz: float = Field(1.0, gt=0)
+    vision_ring_minutes: int = Field(10, gt=0)   # diagnostic frame ring buffer (memory)
+    # Byte cap on that ring, per input: 10 min of 640x360 BGR at 1 Hz is ~396 MiB.
+    vision_ring_max_mb: int = Field(64, gt=0)
+    vision_min_fps: float = Field(0.2, ge=0)     # below this -> input is degraded
+    # A frame older than this is stale: no evidence, and the input is not ready.
+    vision_stall_seconds: float = Field(3.0, gt=0)
+    # How long a new input may take to deliver its first frame before it is failed.
+    vision_startup_grace_seconds: float = Field(10.0, gt=0)
+    vision_rtsp_timeout_ms: int = Field(5000, gt=0)  # RTSP open/read timeout
+    # Per-camera frame source when rig.yaml does not say: auto (RTSP when
+    # CAMERA_<n>_RTSP_URL is set, else snapshot) | rtsp | snapshot | disabled.
+    vision_camera_source: Literal["auto", "rtsp", "snapshot", "disabled"] = "auto"
     vision_program_device: str | None = None  # cv2 device index/name for program
     vision_frame_source: str = "live"      # live | dir
     vision_frame_dir: str | None = None    # FRAME_SOURCE=dir root (per-tag subdirs)
@@ -595,6 +632,16 @@ class Settings(BaseSettings):
     slide_verify_semantic_enabled: bool = False
     slide_verify_semantic_threshold: float = 0.75
 
+    @field_validator("vision_program_device", "vision_frame_dir", "mgx_usb_device_index", mode="before")
+    @classmethod
+    def _optional_capture_setting(cls, value, info):
+        return blank_to_none(value, info.field_name)
+
+    @field_validator("slide_verify_device", mode="before")
+    @classmethod
+    def _optional_slide_device(cls, value, info):
+        return blank_to_none(value, info.field_name) or ""
+
     class Config:
         env_file = Path(__file__).resolve().parents[2] / ".env"
         case_sensitive = False
@@ -622,6 +669,13 @@ try:
 except Exception as exc:  # pragma: no cover - exercised via subprocess in tests
     print(f"FATAL: invalid configuration -- {exc}", file=sys.stderr)
     raise
+
+if comment_only_settings:
+    print(
+        "WARNING: these settings hold only a comment and are treated as not set "
+        "(put the comment on its own line): " + ", ".join(sorted(comment_only_settings)),
+        file=sys.stderr,
+    )
 
 if settings.unknown_keys:
     print(

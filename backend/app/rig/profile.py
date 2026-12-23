@@ -59,6 +59,15 @@ MASK = "***"
 
 _ENV_REF = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 
+VisionSource = Literal["auto", "rtsp", "snapshot", "disabled"]
+HTTP_DEFAULT_PORT = 80
+CAMERA_SECRET_FIELDS = ("password", "rtsp_password")
+CAMERA_URL_FIELDS = ("snapshot_url", "rtsp_url")
+# Fields whose rejected value is never repeated in a validation message.
+_NEVER_ECHOED = frozenset(CAMERA_SECRET_FIELDS + CAMERA_URL_FIELDS)
+# The login fields each frame source reads; "${VAR}" in one must resolve.
+_SOURCE_LOGIN_FIELDS = {"rtsp": ("rtsp_username", "rtsp_password"), "snapshot": ("username", "password")}
+
 CueAdvance = Literal["manual", "timer", "song_end", "ai"]
 CueTransition = Literal["cut", "auto"]
 ActionKind = Literal["atem_program", "ptz_preset", "slide", "note"]
@@ -76,6 +85,15 @@ def resolve_env_ref(value: Optional[str]) -> Optional[str]:
     if not match:
         return value
     return os.environ.get(match.group(1))
+
+
+def unresolved_env_ref(value: Optional[str]) -> Optional[str]:
+    """The variable name when ``value`` is ``"${NAME}"`` and NAME is not set in
+    the process environment (a name in ``.env`` alone is not enough)."""
+    match = _ENV_REF.match((value or "").strip())
+    if match and match.group(1) not in os.environ:
+        return match.group(1)
+    return None
 
 
 class _Strict(BaseModel):
@@ -96,13 +114,48 @@ class CameraSpec(_Strict):
     visca_udp: bool = False
     atem_input: int = Field(ge=1)
     snapshot_url: Optional[str] = None
+    snapshot_auth: Literal["digest", "basic", "none"] = "digest"
     rtsp_url: Optional[str] = None
+    rtsp_username: Optional[str] = None
+    rtsp_password: Optional[str] = None  # literal or "${ENV_VAR}"
+    # Where the vision layer gets this camera's frames. None = VISION_CAMERA_SOURCE.
+    vision_source: Optional[VisionSource] = None
 
     @model_validator(mode="after")
     def _default_name(self) -> "CameraSpec":
         if not self.name:
             self.name = f"Camera {self.id}"
         return self
+
+    @field_validator("rtsp_url")
+    @classmethod
+    def _rtsp_only(cls, value: Optional[str]) -> Optional[str]:
+        from app.vision.endpoints import STREAM_SCHEMES, has_scheme
+
+        # The capture backend also opens files, devices and other protocols.
+        if value and not has_scheme(value, STREAM_SCHEMES):
+            raise ValueError("must be an rtsp:// or rtsps:// URL with a host")
+        return value
+
+    @field_validator("snapshot_url")
+    @classmethod
+    def _http_only(cls, value: Optional[str]) -> Optional[str]:
+        from app.vision.endpoints import HTTP_SCHEMES, has_scheme
+
+        if value and not has_scheme(value, HTTP_SCHEMES):
+            raise ValueError("must be an http:// or https:// URL with a host")
+        return value
+
+    def unresolved_env_refs(self, mode: str) -> list[str]:
+        """``field: ${NAME}`` for each login field of ``mode`` (``rtsp`` or
+        ``snapshot``) that refers to an environment variable which is not set.
+        Such a reference would otherwise quietly become "no password"."""
+        missing = []
+        for field in _SOURCE_LOGIN_FIELDS.get(mode, ()):
+            name = unresolved_env_ref(getattr(self, field))
+            if name:
+                missing.append(f"{field}: ${{{name}}}")
+        return missing
 
     def resolved_username(self) -> Optional[str]:
         return resolve_env_ref(self.username)
@@ -111,10 +164,40 @@ class CameraSpec(_Strict):
         return resolve_env_ref(self.password)
 
     def snapshot(self) -> Optional[str]:
-        """Still-frame URL for the vision layer (explicit, else the PTZOptics CGI default)."""
+        """Still-frame URL for the vision layer (explicit, else the PTZOptics
+        CGI default on the camera's HTTP port)."""
         if self.snapshot_url:
             return self.snapshot_url
-        return f"http://{self.host}/snapshot.jpg" if self.host else None
+        if not self.host:
+            return None
+        authority = self.host if self.port == HTTP_DEFAULT_PORT else f"{self.host}:{self.port}"
+        return f"http://{authority}/snapshot.jpg"
+
+    def stream_url(self) -> Optional[str]:
+        """RTSP URL for the vision layer: ``rtsp_url`` here, else the
+        ``CAMERA_<id>_RTSP_URL`` setting. No credentials are added."""
+        return self.rtsp_url or legacy_rtsp_url(self.id)
+
+    def stream_url_with_credentials(self) -> Optional[str]:
+        """:meth:`stream_url` with ``rtsp_username`` / ``rtsp_password`` applied.
+        For the capture backend only: never log or return this value."""
+        url = self.stream_url()
+        if not url:
+            return None
+        from app.vision.endpoints import with_credentials
+
+        return with_credentials(url, resolve_env_ref(self.rtsp_username), resolve_env_ref(self.rtsp_password))
+
+    def source_mode(self) -> str:
+        """Effective frame source: ``rtsp``, ``snapshot`` or ``disabled``.
+
+        ``vision_source`` here wins over ``VISION_CAMERA_SOURCE``; ``auto``
+        means RTSP when a stream URL is configured, otherwise snapshot.
+        """
+        mode = self.vision_source or settings.vision_camera_source
+        if mode != "auto":
+            return mode
+        return "rtsp" if self.stream_url() else "snapshot"
 
 
 class SwitcherSpec(_Strict):
@@ -274,6 +357,17 @@ class RigProfile(_Strict):
     # -- validation ----------------------------------------------------------
     @model_validator(mode="after")
     def _cross_checks(self) -> "RigProfile":
+        self._check_role_cameras(self._check_cameras())
+        self._check_cues()
+        self._check_heading_synonyms()
+        for role in self.follower.roles or []:
+            if role not in self.mixer.roles:
+                raise ValueError(f"follower.roles: '{role}' {self._not_a_mixer_role()}")
+        return self
+
+    def _check_cameras(self) -> dict[int, int]:
+        """Camera ids and ATEM inputs are unique, and the slides input is not a
+        camera's. Returns camera id -> position."""
         ids: dict[int, int] = {}
         inputs: dict[int, int] = {}
         for index, camera in enumerate(self.cameras):
@@ -291,27 +385,38 @@ class RigProfile(_Strict):
                 f"switcher.slides_input: ATEM input {self.switcher.slides_input} is camera "
                 f"{self.cameras[inputs[self.switcher.slides_input]].id}'s input"
             )
-        if self.cameras:
-            for role, shot in self.roles.items():
-                if shot.camera not in ids:
-                    known = ", ".join(str(c) for c in sorted(ids))
-                    raise ValueError(f"roles.{role}.camera: no camera with id {shot.camera} (cameras: {known})")
+        return ids
+
+    def _check_role_cameras(self, ids: dict[int, int]) -> None:
+        if not self.cameras:
+            return
+        for role, shot in self.roles.items():
+            if shot.camera not in ids:
+                known = ", ".join(str(c) for c in sorted(ids))
+                raise ValueError(f"roles.{role}.camera: no camera with id {shot.camera} (cameras: {known})")
+
+    def _check_cues(self) -> None:
         seen_cues: set[str] = set()
         for index, cue in enumerate(self.cues):
             if cue.id in seen_cues:
                 raise ValueError(f"cues[{index}].id: duplicate cue override '{cue.id}'")
             seen_cues.add(cue.id)
-            if cue.cover_with is not None and isinstance(cue.cover_with, str):
-                self.resolve_input(cue.cover_with, where=f"cues[{index}].cover_with")
-            for a_index, action in enumerate(cue.actions or []):
-                if action.type == "atem_program" and isinstance(action.input, str):
-                    self.resolve_input(action.input, where=f"cues[{index}].actions[{a_index}].input")
-            for c_index, channel in enumerate(cue.channels or []):
-                if isinstance(channel, str) and channel not in self.mixer.roles:
-                    raise ValueError(
-                        f"cues[{index}].channels[{c_index}]: '{channel}' is not a mixer role "
-                        f"(mixer.roles: {', '.join(self.mixer.roles) or 'none'})"
-                    )
+            self._check_cue(index, cue)
+
+    def _check_cue(self, index: int, cue: "CueOverride") -> None:
+        if isinstance(cue.cover_with, str):
+            self.resolve_input(cue.cover_with, where=f"cues[{index}].cover_with")
+        for a_index, action in enumerate(cue.actions or []):
+            if action.type == "atem_program" and isinstance(action.input, str):
+                self.resolve_input(action.input, where=f"cues[{index}].actions[{a_index}].input")
+        self._check_cue_channels(index, cue)
+
+    def _check_cue_channels(self, index: int, cue: "CueOverride") -> None:
+        for c_index, channel in enumerate(cue.channels or []):
+            if isinstance(channel, str) and channel not in self.mixer.roles:
+                raise ValueError(f"cues[{index}].channels[{c_index}]: '{channel}' {self._not_a_mixer_role()}")
+
+    def _check_heading_synonyms(self) -> None:
         for cue_id, patterns in self.heading_synonyms.items():
             if not synonym_cue_ids(cue_id):
                 raise ValueError(f"heading_synonyms.{cue_id!r}: the key must be a cue id (or 'id1,id2')")
@@ -320,13 +425,9 @@ class RigProfile(_Strict):
                     re.compile(pattern, re.IGNORECASE)
                 except re.error as exc:
                     raise ValueError(f"heading_synonyms.{cue_id}[{p_index}]: invalid regex: {exc}")
-        for role in self.follower.roles or []:
-            if role not in self.mixer.roles:
-                raise ValueError(
-                    f"follower.roles: '{role}' is not a mixer role "
-                    f"(mixer.roles: {', '.join(self.mixer.roles) or 'none'})"
-                )
-        return self
+
+    def _not_a_mixer_role(self) -> str:
+        return f"is not a mixer role (mixer.roles: {', '.join(self.mixer.roles) or 'none'})"
 
     # -- lookups -------------------------------------------------------------
     def camera(self, camera_id: int) -> Optional[CameraSpec]:
@@ -382,19 +483,22 @@ class RigProfile(_Strict):
         if lowered == SLIDES_INPUT_NAME:
             return self.switcher.slides_input
         if lowered.startswith("camera:"):
-            try:
-                camera_id = int(lowered.split(":", 1)[1])
-            except ValueError:
-                raise ValueError(f"{where}: '{value}' should be camera:<id>")
-            mapped = self.atem_input_for_camera(camera_id)
-            if mapped is None:
-                raise ValueError(f"{where}: no camera with id {camera_id}")
-            return mapped
+            return self._camera_input(lowered, value, where)
         for name, input_id in self.switcher.inputs.items():
             if name.lower() == lowered:
                 return int(input_id)
         names = ", ".join(sorted(self.switcher.inputs)) or "none"
         raise ValueError(f"{where}: unknown ATEM input '{value}' (switcher.inputs: {names}, or 'slides')")
+
+    def _camera_input(self, lowered: str, value: Union[int, str], where: str) -> int:
+        try:
+            camera_id = int(lowered.split(":", 1)[1])
+        except ValueError:
+            raise ValueError(f"{where}: '{value}' should be camera:<id>")
+        mapped = self.atem_input_for_camera(camera_id)
+        if mapped is None:
+            raise ValueError(f"{where}: no camera with id {camera_id}")
+        return mapped
 
     def cue_override(self, cue_id: str) -> Optional[CueOverride]:
         for cue in self.cues:
@@ -406,24 +510,11 @@ class RigProfile(_Strict):
     @classmethod
     def default_from_settings(cls) -> "RigProfile":
         """Today's single-PTZ rig, read from the ``.env`` settings."""
-        roles = {}
-        for role in SETTINGS_CAMERA_ROLES:
-            camera_id = getattr(settings, f"camera_role_{role}_camera", None)
-            preset_id = getattr(settings, f"camera_role_{role}_preset", None)
-            if camera_id is not None and preset_id is not None:
-                roles[role] = RoleShot(camera=int(camera_id), preset=int(preset_id))
-        mixer_roles = {
-            role: int(getattr(settings, f"mixer_{role}_channel"))
-            for role in SETTINGS_MIXER_ROLES
-            if getattr(settings, f"mixer_{role}_channel", None) is not None
-        }
+        roles = _settings_camera_roles()
+        mixer_roles = _settings_mixer_roles()
         ptz_id = int(getattr(settings, "ptz_camera_id", 1) or 1)
         cam1 = int(settings.atem_camera1_input)
         slides = int(settings.atem_camera2_input)
-        if settings.mgx_usb_enabled:
-            mixer_driver = "mgx16_usb"
-        else:
-            mixer_driver = "mock" if settings.enable_mock_mixer else "meter_feed"
         profile = cls(
             church=ChurchSpec(
                 name=DEFAULT_CHURCH_NAME,
@@ -449,7 +540,7 @@ class RigProfile(_Strict):
                 inputs={f"camera_{ptz_id}": cam1, SLIDES_INPUT_NAME: slides},
                 slides_input=slides,
             ),
-            mixer=MixerSpec(driver=mixer_driver, roles=mixer_roles),
+            mixer=MixerSpec(driver=_settings_mixer_driver(), roles=mixer_roles),
             presentation=PresentationSpec(
                 driver="mock" if settings.enable_mock_easyworship else "easyworship",
                 host=settings.easyworship_remote_host,
@@ -474,26 +565,10 @@ class RigProfile(_Strict):
             data = {}
         if not isinstance(data, dict):
             raise RigProfileError(f"{label}: the top level must be a mapping of sections, not {type(data).__name__}")
-        base = cls.default_from_settings().model_dump(mode="json")
-        merged: dict[str, Any] = dict(base)
+        merged: dict[str, Any] = cls.default_from_settings().model_dump(mode="json")
         for key, value in data.items():
-            if key in ("roles", "heading_synonyms") and isinstance(value, dict) and isinstance(merged.get(key), dict):
-                # Profile entries first (iteration order is lookup priority), then
-                # the settings roles the profile does not mention.
-                merged[key] = {**value, **{k: v for k, v in merged[key].items() if k not in value}}
-            elif key in ("church", "switcher", "mixer", "presentation", "follower") and isinstance(value, dict):
-                merged[key] = {**merged.get(key, {}), **value}
-            else:
-                merged[key] = value
-        if isinstance(data.get("mixer"), dict) and "roles" in data["mixer"]:
-            # The profile replaced the mixer roles: inherited follower roles that
-            # no longer exist (e.g. liturgist) are dropped rather than rejected.
-            follower = dict(merged.get("follower") or {})
-            given = data.get("follower") if isinstance(data.get("follower"), dict) else {}
-            if "roles" not in given and follower.get("roles"):
-                mixer_roles = data["mixer"]["roles"] if isinstance(data["mixer"]["roles"], dict) else {}
-                follower["roles"] = [r for r in follower["roles"] if r in mixer_roles]
-                merged["follower"] = follower
+            merged[key] = _merge_section(key, value, merged.get(key))
+        _drop_orphaned_follower_roles(merged, data)
         try:
             profile = cls.model_validate(merged)
         except ValidationError as exc:
@@ -515,15 +590,15 @@ class RigProfile(_Strict):
         data = self.model_dump(mode="json", exclude_none=True)
         if masked:
             for camera in data.get("cameras", []):
-                if camera.get("password"):
-                    camera["password"] = MASK
+                _mask_camera(camera)
         return data
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.to_data(), sort_keys=False, allow_unicode=True, default_flow_style=False)
 
     def masked(self) -> dict:
-        """JSON-safe view for the API: passwords replaced by ``***``."""
+        """JSON-safe view for the API: passwords replaced by ``***`` and any
+        credentials embedded in a camera URL removed."""
         return self.to_data(masked=True)
 
     def summary(self) -> dict:
@@ -541,24 +616,111 @@ class RigProfile(_Strict):
         }
 
 
+def legacy_rtsp_url(camera_id: int) -> Optional[str]:
+    """``CAMERA_<id>_RTSP_URL`` (owned by the legacy vision settings), if set."""
+    from app.vision.config import VisionSettings
+
+    return VisionSettings().rtsp_url(camera_id)
+
+
+def _mask_camera(camera: dict) -> None:
+    for field in CAMERA_SECRET_FIELDS:
+        if camera.get(field):
+            camera[field] = MASK
+    for field in CAMERA_URL_FIELDS:
+        if camera.get(field):
+            from app.vision.endpoints import mask_url
+
+            camera[field] = mask_url(camera[field])
+
+
 def synonym_cue_ids(key: str) -> list[str]:
     """Cue ids named by a ``heading_synonyms`` key (``"sermon"`` or ``"benediction,service_end"``)."""
     return [part.strip() for part in str(key).split(",") if part.strip()]
 
 
 def format_validation_error(exc: ValidationError, label: str) -> str:
-    lines = []
-    for error in exc.errors():
-        loc = ""
-        for part in error.get("loc", ()):
-            loc += f"[{part}]" if isinstance(part, int) else (f".{part}" if loc else str(part))
-        message = error.get("msg", "invalid value")
-        if message.startswith("Value error, "):
-            message = message[len("Value error, "):]
-        value = error.get("input")
-        shown = "" if error.get("type") == "missing" or isinstance(value, (dict, list)) else f" (got {value!r})"
-        lines.append(f"{label}: {loc}: {message}{shown}" if loc else f"{label}: {message}{shown}")
-    return "\n".join(lines)
+    return "\n".join(_error_line(error, label) for error in exc.errors())
+
+
+def _error_location(parts: Any) -> str:
+    """``cameras[0].host`` from pydantic's ``("cameras", 0, "host")``."""
+    loc = ""
+    for part in parts:
+        if isinstance(part, int):
+            loc += f"[{part}]"
+        else:
+            loc += f".{part}" if loc else str(part)
+    return loc
+
+
+def _error_line(error: Any, label: str) -> str:
+    parts = error.get("loc", ())
+    loc = _error_location(parts)
+    message = error.get("msg", "invalid value").removeprefix("Value error, ")
+    value = error.get("input")
+    secret = bool(parts) and parts[-1] in _NEVER_ECHOED  # a password, or a URL that may hold one
+    hidden = secret or error.get("type") == "missing" or isinstance(value, (dict, list))
+    shown = "" if hidden else f" (got {value!r})"
+    where = f"{label}: {loc}" if loc else label
+    return f"{where}: {message}{shown}"
+
+
+# Sections whose entries are looked up by key: the profile's entries come first
+# (iteration order is lookup priority), then the settings ones it does not mention.
+_KEYED_SECTIONS = ("roles", "heading_synonyms")
+# Sections merged field by field over the settings defaults.
+_FIELD_SECTIONS = ("church", "switcher", "mixer", "presentation", "follower")
+
+
+def _merge_section(key: str, value: Any, inherited: Any) -> Any:
+    """One top-level profile section laid over the value derived from settings."""
+    if not isinstance(value, dict):
+        return value
+    if key in _KEYED_SECTIONS and isinstance(inherited, dict):
+        return {**value, **{k: v for k, v in inherited.items() if k not in value}}
+    if key in _FIELD_SECTIONS:
+        return {**(inherited or {}), **value}
+    return value
+
+
+def _drop_orphaned_follower_roles(merged: dict[str, Any], data: dict) -> None:
+    """When the profile replaced the mixer roles, inherited follower roles that
+    no longer exist (e.g. liturgist) are dropped rather than rejected."""
+    mixer = data.get("mixer")
+    if not isinstance(mixer, dict) or "roles" not in mixer:
+        return
+    follower = dict(merged.get("follower") or {})
+    given = data.get("follower") if isinstance(data.get("follower"), dict) else {}
+    if "roles" in given or not follower.get("roles"):
+        return
+    mixer_roles = mixer["roles"] if isinstance(mixer["roles"], dict) else {}
+    follower["roles"] = [r for r in follower["roles"] if r in mixer_roles]
+    merged["follower"] = follower
+
+
+def _settings_camera_roles() -> dict[str, RoleShot]:
+    roles = {}
+    for role in SETTINGS_CAMERA_ROLES:
+        camera_id = getattr(settings, f"camera_role_{role}_camera", None)
+        preset_id = getattr(settings, f"camera_role_{role}_preset", None)
+        if camera_id is not None and preset_id is not None:
+            roles[role] = RoleShot(camera=int(camera_id), preset=int(preset_id))
+    return roles
+
+
+def _settings_mixer_roles() -> dict[str, int]:
+    return {
+        role: int(getattr(settings, f"mixer_{role}_channel"))
+        for role in SETTINGS_MIXER_ROLES
+        if getattr(settings, f"mixer_{role}_channel", None) is not None
+    }
+
+
+def _settings_mixer_driver() -> str:
+    if settings.mgx_usb_enabled:
+        return "mgx16_usb"
+    return "mock" if settings.enable_mock_mixer else "meter_feed"
 
 
 def _split_csv(value: Optional[str]) -> set[str]:
