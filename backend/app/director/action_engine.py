@@ -134,6 +134,13 @@ class ActionEngine:
             return obs.speaker_role
         return None
 
+    def _role_audio_unavailable(self, role: str) -> bool:
+        """The role is being listened to, and right now nothing is heard from
+        its channel at all (stale meters, no PCM)."""
+        roles = getattr(service_context, "speaking_roles", None)
+        entry = roles.get(role) if isinstance(roles, dict) else None
+        return isinstance(entry, dict) and entry.get("available") is False
+
     def _role_speaking_since(self, role: str, now: float) -> Optional[float]:
         """Monotonic time the role started its current utterance, or None if quiet."""
         roles = getattr(service_context, "speaking_roles", None)
@@ -160,6 +167,9 @@ class ActionEngine:
         role = self._on_air_role()
         if not role:
             return None
+        if self._role_audio_unavailable(role):
+            # "Quiet" would be a guess: nothing is being heard from this role.
+            return f"speech boundary unknown: no audio for {role}"
         since = self._role_speaking_since(role, now)
         if since is None:
             return None  # on-air speaker is quiet: a natural boundary

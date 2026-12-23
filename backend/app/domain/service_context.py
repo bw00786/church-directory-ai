@@ -111,7 +111,11 @@ class ServiceContext:
         """
         self.last_observation = observation
         if not observation.transcript:
-            self.set_speaking(observation.speaker_role, observation.speaking)
+            self.set_speaking(
+                observation.speaker_role,
+                observation.speaking,
+                available=getattr(observation, "available", True),
+            )
             return
         if observation.speaking:
             self.transcript.append(
@@ -159,30 +163,54 @@ class ServiceContext:
                 return True
         return False
 
-    def set_speaking(self, role: str, speaking: bool, at: Optional[float] = None) -> bool:
-        """Update ``speaking_roles[role]``; bumps the version only on a change."""
+    def set_speaking(
+        self, role: str, speaking: bool, at: Optional[float] = None, *, available: bool = True
+    ) -> bool:
+        """Update ``speaking_roles[role]``; bumps the version only on a change.
+
+        ``available=False`` means there is no usable audio for the role: it
+        is recorded as not speaking, flagged ``available: False``, and its
+        ``last_spoke_at`` is left alone -- losing the audio is not the moment
+        somebody stopped talking.
+        """
         if not role:
             return False
+        speaking = bool(speaking) and available
         now = self._wall() if at is None else at
         entry = self.speaking_roles.get(role)
         if entry is None:
             self.speaking_roles[role] = {
-                "speaking": bool(speaking),
+                "speaking": speaking,
                 "since": now,
                 "last_spoke_at": now if speaking else None,
                 "is_singing": None,
+                "available": available,
             }
-            self._touch()
-            return True
-        if entry["speaking"] == bool(speaking):
+        elif not self._update_speaking(entry, speaking, available, now):
+            return False
+        self._touch()
+        return True
+
+    @staticmethod
+    def _update_speaking(entry: dict, speaking: bool, available: bool, now: float) -> bool:
+        """Apply a new reading to an existing entry; False when nothing changed."""
+        if entry["speaking"] == speaking and entry.get("available", True) == available:
             if speaking:
                 entry["last_spoke_at"] = now
             return False
-        entry["speaking"] = bool(speaking)
-        entry["since"] = now
-        entry["last_spoke_at"] = now
-        self._touch()
+        entry["available"] = available
+        if entry["speaking"] != speaking:
+            entry["speaking"] = speaking
+            entry["since"] = now
+            if available:  # a real start or stop, not the audio going away
+                entry["last_spoke_at"] = now
         return True
+
+    def audio_available(self, role: str) -> Optional[bool]:
+        """True/False when the role's audio is known to be usable or not;
+        None when nothing has ever been recorded for it."""
+        entry = self.speaking_roles.get(role)
+        return None if entry is None else bool(entry.get("available", True))
 
     def active_speakers(self) -> list:
         """Roles speaking now, most recently started first."""
@@ -210,9 +238,12 @@ class ServiceContext:
         return max(0.0, self._wall() - entry["since"])
 
     def silent_for(self, role: str) -> Optional[float]:
-        """Seconds since ``role`` last spoke; None when it never spoke or is speaking."""
+        """Seconds since ``role`` last spoke; None when it never spoke, is
+        speaking, or its audio is unavailable (silence cannot be measured)."""
         entry = self.speaking_roles.get(role)
         if not entry or entry.get("speaking") or entry.get("last_spoke_at") is None:
+            return None
+        if not entry.get("available", True):
             return None
         return max(0.0, self._wall() - entry["last_spoke_at"])
 

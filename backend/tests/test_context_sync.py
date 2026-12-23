@@ -265,7 +265,7 @@ async def test_initial_sync_seeds_context_from_live_services(fresh_context, monk
     assert fresh_context.current_atem_program == CAM1 and fresh_context.current_atem_preview == CAM2
     assert fresh_context.current_easyworship_item == "Scripture" and fresh_context.current_easyworship_slide == 3
     assert fresh_context.speaking_roles["liturgist"] == {"speaking": True, "since": 123.0, "last_spoke_at": 123.0,
-                                                          "is_singing": None}
+                                                          "is_singing": None, "available": True}
     assert fresh_context.plan_index == 7
     assert fresh_context.current_camera_role == "liturgist"
     assert fresh_context.state == ServiceState.SCRIPTURE and fresh_context.state_source == "cue"

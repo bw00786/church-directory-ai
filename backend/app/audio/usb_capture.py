@@ -28,6 +28,19 @@ Signal path (hardening pass):
 Hard rule (WO section 6): a configured channel index outside the device's
 channel count is a refusal, not a clamp — wrong-channel audio attributed to the
 pastor is worse than no audio.
+
+Device selection never falls back to the system's default microphone. The
+device is the explicit ``MGX_USB_DEVICE_INDEX`` (which must exist and have
+inputs) or an input device whose name contains ``MGX_USB_DEVICE_NAME``,
+optionally narrowed by ``MGX_USB_HOST_API``. Windows lists one physical desk
+once per host API; among several matches the one that can carry the channel
+map is chosen and the choice is logged with the alternatives. Nothing here
+installs or changes a driver.
+
+After an unplug the stream goes quiet. ``stalled`` reports that and
+``restart`` reopens the device; the audio observer calls it with a growing
+delay, so a desk that is plugged back in is picked up without a restart of the
+app and a missing one is not hammered.
 """
 
 from __future__ import annotations
@@ -192,6 +205,9 @@ class UsbMultichannelCapture:
         self.enabled = settings.mgx_usb_enabled
         self.device_name = settings.mgx_usb_device_name
         self.device_index = settings.mgx_usb_device_index
+        self.host_api = (getattr(settings, "mgx_usb_host_api", "") or "").strip()
+        self._device_label: Optional[str] = None  # what was actually opened
+        self._started_at: Optional[float] = None
         self.configured_rate = settings.mgx_usb_sample_rate
         self.stall_seconds = settings.mgx_usb_stall_seconds
 
@@ -240,6 +256,31 @@ class UsbMultichannelCapture:
 
     def healthy(self, channel: int) -> bool:
         return self._running and self.frame_age(channel) < self.stall_seconds
+
+    @property
+    def stalled(self) -> bool:
+        """Running, past its first ``stall_seconds``, and no role channel has
+        delivered a frame within that time: the device has gone away."""
+        if not self._running or self._started_at is None:
+            return False
+        if time.monotonic() - self._started_at < self.stall_seconds:
+            return False
+        return all(self.frame_age(rc.channel) >= self.stall_seconds for rc in self._role_channels)
+
+    async def restart(self) -> bool:
+        """Close the stream and open the configured device again.
+
+        PortAudio lists devices once, when it starts; it is restarted here so
+        that a desk plugged back in can be found. Raises UsbCaptureError like
+        :meth:`start` when the device is not there.
+        """
+        await self.stop()
+        for step in ("_terminate", "_initialize"):
+            refresh = getattr(sd, step, None)
+            if callable(refresh):
+                with contextlib.suppress(Exception):
+                    refresh()
+        return await self.start()
 
     # -- lifecycle ------------------------------------------------------------
     async def start(self) -> bool:
@@ -293,6 +334,9 @@ class UsbMultichannelCapture:
             target=self._drain_loop, name="mgx-usb-drain", daemon=True
         )
         self._drain_thread.start()
+        self._device_label = str(info["name"])
+        self._started_at = time.monotonic()
+        self._last_frame.clear()
         logger.info(
             "MGX USB capture started",
             device=info["name"],
@@ -313,19 +357,86 @@ class UsbMultichannelCapture:
             await asyncio.to_thread(thread.join, 2.0)
         self._drain_thread = None
         self._loop = None
+        self._started_at = None
 
     # -- device / rate resolution --------------------------------------------
-    def _resolve_device(self):
+    def _resolve_device(self) -> int:
+        """Index of the device to open. Never the system default."""
         if self.device_index is not None:
-            return self.device_index
+            return self._checked_index(int(self.device_index))
+        if not (self.device_name or "").strip():
+            raise UsbCaptureError(
+                "no capture device configured: set MGX_USB_DEVICE_NAME or MGX_USB_DEVICE_INDEX "
+                "(the default microphone is never used)"
+            )
+        candidates = self._named_inputs()
+        if not candidates:
+            wanted = f"'{self.device_name}'" + (f" on host API '{self.host_api}'" if self.host_api else "")
+            raise UsbCaptureError(
+                f"no input device matching name {wanted} (set MGX_USB_DEVICE_INDEX to override)"
+            )
+        return self._choose(candidates)
+
+    def _checked_index(self, index: int) -> int:
+        """The explicit index, if a device with inputs is really there."""
+        try:
+            info = sd.query_devices(index)
+        except Exception as e:  # noqa: BLE001 - PortAudio raises its own types
+            raise UsbCaptureError(f"no audio device at MGX_USB_DEVICE_INDEX={index}") from e
+        if int(info.get("max_input_channels", 0)) <= 0:
+            raise UsbCaptureError(
+                f"device {index} ('{info.get('name')}') has no inputs: it is an output device"
+            )
+        wanted = (self.device_name or "").strip().lower()
+        if wanted and wanted not in str(info.get("name", "")).lower():
+            # Indexes move when devices come and go (replug, remote desktop).
+            logger.warning(
+                "MGX_USB_DEVICE_INDEX points at a device whose name does not match "
+                "MGX_USB_DEVICE_NAME; check that it is still the desk",
+                index=index,
+                device=info.get("name"),
+                expected=self.device_name,
+            )
+        return index
+
+    def _host_api_name(self, device: dict) -> str:
+        try:
+            return str(sd.query_hostapis(device["hostapi"])["name"])
+        except Exception:  # noqa: BLE001 - optional detail only
+            return ""
+
+    def _named_inputs(self) -> List[Tuple[int, dict, str]]:
+        """``(index, device, host API name)`` for input devices matching the
+        configured name (and host API, when one is configured)."""
         target = self.device_name.lower()
-        for idx, dev in enumerate(sd.query_devices()):
-            if dev.get("max_input_channels", 0) > 0 and target in dev["name"].lower():
-                return idx
-        raise UsbCaptureError(
-            f"no input device matching name '{self.device_name}' "
-            "(set MGX_USB_DEVICE_INDEX to override)"
-        )
+        wanted_api = self.host_api.lower()
+        found = []
+        for index, device in enumerate(sd.query_devices()):
+            if device.get("max_input_channels", 0) <= 0 or target not in device["name"].lower():
+                continue
+            api = self._host_api_name(device)
+            if wanted_api and wanted_api not in api.lower():
+                continue
+            found.append((index, device, api))
+        return found
+
+    def _choose(self, candidates: List[Tuple[int, dict, str]]) -> int:
+        """One device out of the matches: the first that can carry the channel
+        map. Several matches are normal (one per host API); the choice and the
+        alternatives are logged so that it can be pinned."""
+        able = [c for c in candidates if int(c[1]["max_input_channels"]) >= self._max_channel]
+        chosen = (able or candidates)[0]
+        if len(candidates) > 1:
+            logger.warning(
+                "Several input devices match MGX_USB_DEVICE_NAME; set MGX_USB_HOST_API or "
+                "MGX_USB_DEVICE_INDEX to pin one",
+                chosen=chosen[0],
+                candidates=[
+                    {"index": i, "name": d["name"], "host_api": api, "inputs": d["max_input_channels"]}
+                    for i, d, api in candidates
+                ],
+            )
+        return chosen[0]
 
     def _negotiate_rate(self, device, info) -> int:
         candidates = [self.configured_rate, 48000, int(info.get("default_samplerate", 48000))]
@@ -466,6 +577,9 @@ class UsbMultichannelCapture:
             "running": self._running,
             "device_name": self.device_name,
             "device_index": self.device_index,
+            "host_api": self.host_api or None,
+            "device_opened": self._device_label,
+            "stalled": self.stalled,
             "sample_rate": self._sample_rate,
             "channels": {rc.role: rc.channel for rc in self._role_channels},
             "clock_source": self._clock_source,

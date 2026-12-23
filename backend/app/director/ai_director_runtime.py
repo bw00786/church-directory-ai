@@ -469,6 +469,7 @@ class AIDirectorRuntime:
         # state stays in sync; only the resulting actions honor the mode gate.
         new_lines = self._drain_new_transcript()
         service_end_recognizer.observe_state(service_context.state)
+        service_end_recognizer.observe_audio(service_context.speaking_roles)
         for line in new_lines:
             service_end_recognizer.observe_transcript(line)
 

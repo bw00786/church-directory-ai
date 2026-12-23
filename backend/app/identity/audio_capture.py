@@ -69,6 +69,14 @@ class AudioCaptureService:
             return
         if self._running:
             return
+        if self.device is None or not str(self.device).strip():
+            # sounddevice would open the system's default input: whatever
+            # microphone the laptop happens to have. That is never the desk.
+            logger.warning(
+                "Audio capture not started: AUDIO_CAPTURE_DEVICE is not set and the "
+                "default microphone is never used"
+            )
+            return
 
         try:
             self._stream = sd.InputStream(

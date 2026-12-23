@@ -9,6 +9,10 @@ service has ended and proposes the wind-down:
 2. **Fire** once armed and the room stays quiet for
    ``service_end_silence_seconds`` (the congregation has been dismissed / the
    postlude has faded), proposing a ``SERVICE_STATE_CHANGE`` to ``post_service``.
+   Quiet has to be *heard*: the seconds count only while at least one role's
+   audio is available (``observe_audio``). With no audio at all the wait is
+   started again, so a dead meter feed or an unplugged USB device can never
+   end the service.
 3. **Shut down** (optional, ``service_end_auto_shutdown`` + ai_directed): request
     operator approval to stop the ATEM stream/recording, blank EasyWorship, and
     home the cameras. Stream/record proposals retain their policy gates.
@@ -50,6 +54,10 @@ class ServiceEndRecognizer:
         self._armed_reason: Optional[str] = None
         self._last_voice_at = now()
         self._fired = False
+        # None: never told (a caller that does not report audio). False: told
+        # that nothing can be heard, which blocks firing.
+        self._audio_available: Optional[bool] = None
+        self._blind_logged = False
 
     @property
     def armed(self) -> bool:
@@ -93,9 +101,35 @@ class ServiceEndRecognizer:
         """Mark that someone is currently speaking (resets the silence timer)."""
         self._last_voice_at = self._now()
 
+    def observe_audio(self, speaking_roles: Optional[dict]) -> None:
+        """What audio perception knows right now (``speaking_roles`` of the
+        service context): whether anything can be heard at all, and whether
+        anyone is speaking."""
+        heard = [
+            entry
+            for entry in (speaking_roles or {}).values()
+            if isinstance(entry, dict) and entry.get("available", True)
+        ]
+        self._audio_available = bool(heard)
+        if any(entry.get("speaking") for entry in heard):
+            self.note_voice()
+
+    def _blind(self) -> bool:
+        """Nothing can be heard: quiet cannot be measured, so the wait restarts."""
+        if self._audio_available is not False:
+            self._blind_logged = False
+            return False
+        self._last_voice_at = self._now()
+        if not self._blind_logged:
+            self._blind_logged = True
+            logger.warning("Service-end wait paused: no audio is available to measure quiet")
+        return True
+
     def evaluate(self) -> Optional[ServiceEndProposal]:
         """Fire once the armed service has been quiet long enough."""
         if not settings.service_end_enabled or not self._armed or self._fired:
+            return None
+        if self._blind():
             return None
         quiet_for = self._now() - self._last_voice_at
         if quiet_for < settings.service_end_silence_seconds:
@@ -120,6 +154,7 @@ class ServiceEndRecognizer:
         self._armed = False
         self._armed_reason = None
         self._fired = False
+        self._audio_available = None
         self._last_voice_at = self._now()
 
 

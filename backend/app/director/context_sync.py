@@ -49,6 +49,7 @@ CONSUMED_EVENTS = (
     "EASYWORSHIP_STATE",
     "AUDIO_STARTED",
     "AUDIO_STOPPED",
+    "AUDIO_UNAVAILABLE",
     "TRANSCRIPT",
     "DIRECTOR_CUE_ENTERED",
 )
@@ -123,6 +124,7 @@ class ContextSync:
             "EASYWORSHIP_STATE": self._on_easyworship_state,
             "AUDIO_STARTED": self._on_audio,
             "AUDIO_STOPPED": self._on_audio,
+            "AUDIO_UNAVAILABLE": self._on_audio,
             "TRANSCRIPT": self._on_transcript,
             "DIRECTOR_CUE_ENTERED": self._on_cue_entered,
         }
@@ -169,66 +171,78 @@ class ContextSync:
     async def initial_sync(self) -> Dict[str, bool]:
         """Seed the context from the services' current state. Each source is
         best-effort; the result says which ones contributed."""
-        synced = {"atem": False, "easyworship": False, "audio": False, "cue": False}
-        try:
-            from app.dependencies import get_atem_service_instance
-
-            atem = get_atem_service_instance()
-            if await atem.is_connected():
-                state = await atem.get_state()
-                program = getattr(state, "program_input", None)
-                if program is not None and int(program) > 0:
-                    self._apply_program(int(program))
-                preview = getattr(state, "preview_input", None)
-                if preview is not None and int(preview) > 0:
-                    service_context.set_preview(int(preview))
-                synced["atem"] = True
-        except Exception as e:
-            logger.debug("Context sync: ATEM state unavailable", error=str(e))
-
-        try:
-            from app.easyworship.service import easyworship_service
-
-            state = easyworship_service.live_state
-            if state is not None and getattr(state, "pres_no", None):
-                payload = dict(state.as_dict()) if hasattr(state, "as_dict") else {"pres_no": state.pres_no}
-                payload.setdefault("item_label", easyworship_service.item_label_for(state.pres_no))
-                self._on_easyworship_state(payload)
-                synced["easyworship"] = True
-        except Exception as e:
-            logger.debug("Context sync: EasyWorship state unavailable", error=str(e))
-
-        try:
-            from app.audio.audio_observer import audio_observer
-
-            roles = getattr(audio_observer, "speaking_roles", {}) or {}
-            for role, entry in roles.items():
-                service_context.set_speaking(role, bool(entry.get("speaking")), at=entry.get("since"))
-            synced["audio"] = bool(roles)
-        except Exception as e:
-            logger.debug("Context sync: audio observer unavailable", error=str(e))
-
-        try:
-            from app.director.engine import service_director
-            from app.director.plan_builder import plan_entry_for_cue
-
-            status = service_director.status()
-            cue = service_director.current_cue()
-            if status.running and cue is not None:
-                entry = plan_entry_for_cue(cue)
-                self._on_cue_entered(
-                    {
-                        "cue_id": cue.id,
-                        "index": status.cue_index,
-                        "label": cue.name,
-                        "state": entry.state.value,
-                        "camera_role": entry.camera_role,
-                    }
-                )
-                synced["cue"] = True
-        except Exception as e:
-            logger.debug("Context sync: director state unavailable", error=str(e))
+        synced = {}
+        for name, sync in (
+            ("atem", self._sync_atem),
+            ("easyworship", self._sync_easyworship),
+            ("audio", self._sync_audio),
+            ("cue", self._sync_cue),
+        ):
+            try:
+                synced[name] = bool(await sync())
+            except Exception as e:
+                synced[name] = False
+                logger.debug("Context sync: source unavailable", source=name, error=str(e))
         return synced
+
+    async def _sync_atem(self) -> bool:
+        from app.dependencies import get_atem_service_instance
+
+        atem = get_atem_service_instance()
+        if not await atem.is_connected():
+            return False
+        state = await atem.get_state()
+        program = getattr(state, "program_input", None)
+        if program is not None and int(program) > 0:
+            self._apply_program(int(program))
+        preview = getattr(state, "preview_input", None)
+        if preview is not None and int(preview) > 0:
+            service_context.set_preview(int(preview))
+        return True
+
+    async def _sync_easyworship(self) -> bool:
+        from app.easyworship.service import easyworship_service
+
+        state = easyworship_service.live_state
+        if state is None or not getattr(state, "pres_no", None):
+            return False
+        payload = dict(state.as_dict()) if hasattr(state, "as_dict") else {"pres_no": state.pres_no}
+        payload.setdefault("item_label", easyworship_service.item_label_for(state.pres_no))
+        self._on_easyworship_state(payload)
+        return True
+
+    async def _sync_audio(self) -> bool:
+        from app.audio.audio_observer import audio_observer
+
+        roles = getattr(audio_observer, "speaking_roles", {}) or {}
+        for role, entry in roles.items():
+            service_context.set_speaking(
+                role,
+                bool(entry.get("speaking")),
+                at=entry.get("since"),
+                available=bool(entry.get("available", True)),
+            )
+        return bool(roles)
+
+    async def _sync_cue(self) -> bool:
+        from app.director.engine import service_director
+        from app.director.plan_builder import plan_entry_for_cue
+
+        status = service_director.status()
+        cue = service_director.current_cue()
+        if not status.running or cue is None:
+            return False
+        entry = plan_entry_for_cue(cue)
+        self._on_cue_entered(
+            {
+                "cue_id": cue.id,
+                "index": status.cue_index,
+                "label": cue.name,
+                "state": entry.state.value,
+                "camera_role": entry.camera_role,
+            }
+        )
+        return True
 
     # -- dispatch -------------------------------------------------------------------
     def handle(self, message) -> bool:
@@ -300,7 +314,11 @@ class ContextSync:
         role = payload.get("speaker_role") or payload.get("role")
         if not role:
             return
-        service_context.set_speaking(str(role).lower(), bool(payload.get("speaking")))
+        service_context.set_speaking(
+            str(role).lower(),
+            bool(payload.get("speaking")),
+            available=payload.get("available", True) is not False,
+        )
 
     def _on_transcript(self, payload: dict) -> None:
         role = payload.get("role")

@@ -98,6 +98,11 @@ class RehearsalActionEngine(ActionEngine):
             return obs.speaker_role
         return None
 
+    def _role_audio_unavailable(self, role: str) -> bool:
+        context = self.context
+        entry = context.speaking_roles.get(role) if context is not None else None
+        return isinstance(entry, dict) and entry.get("available") is False
+
     def _role_speaking_since(self, role: str, now: float) -> Optional[float]:
         # Speech boundaries come from the rehearsal context, never the live one.
         context = self.context

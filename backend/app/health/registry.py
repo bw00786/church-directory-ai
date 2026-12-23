@@ -139,6 +139,9 @@ def _mixer() -> dict:
         return _component("down", "meter feed disconnected")
     if info.get("stale"):
         return _component("degraded", f"meters stale > {info.get('stale_seconds')}s")
+    if not info.get("channels"):
+        # An open socket is not a meter reading.
+        return _component("degraded", "meter feed connected; no meters received yet")
     return _component("ok", "meter feed live")
 
 

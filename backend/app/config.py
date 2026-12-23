@@ -335,6 +335,9 @@ class Settings(BaseSettings):
     mgx_usb_enabled: bool = False
     mgx_usb_device_name: str = "MGX"       # device-name substring match
     mgx_usb_device_index: int | None = None  # explicit PortAudio index override
+    # Narrow the name match to one host API (e.g. "WASAPI", "ASIO"); empty = any.
+    # Windows lists the same desk once per host API.
+    mgx_usb_host_api: str = ""
     mgx_usb_sample_rate: int = 48000       # raw capture rate; negotiated w/ driver
     mgx_usb_stall_seconds: float = 2.0     # no frames within this => degraded
 
