@@ -22,6 +22,16 @@ import VisibilityOffIcon from '@mui/icons-material/VisibilityOff'
 
 import { easyworshipAPI } from '@/api/atem'
 
+// What the backend says became of a slide command it could not complete.
+// "not sent" is safe to repeat; the other two mean look at the screen first.
+function failureLabel(error: unknown): string {
+  const status = (error as { response?: { status?: number } })?.response?.status
+  if (status === 503) return 'not sent: EasyWorship offline'
+  if (status === 409) return 'held: last one unconfirmed, check the screen'
+  if (status === 502) return 'not confirmed: check the screen'
+  return 'failed'
+}
+
 export function SlidesPanel() {
   const [connected, setConnected] = useState<boolean | null>(null)
   const [lastAction, setLastAction] = useState<string | null>(null)
@@ -51,8 +61,8 @@ export function SlidesPanel() {
     try {
       await easyworshipAPI.action(name)
       setLastAction(name)
-    } catch {
-      setLastAction(`${name} (failed)`)
+    } catch (e) {
+      setLastAction(`${name} (${failureLabel(e)})`)
     }
   }
 

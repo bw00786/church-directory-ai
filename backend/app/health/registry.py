@@ -135,7 +135,21 @@ def _easyworship() -> dict:
     driver = info.get("driver", "")
     if "Mock" in driver:
         return _component("mock", driver, **{k: info.get(k) for k in ("current_item_label",)})
-    return _component("ok" if info.get("connected") else "down", driver, current_item=info.get("current_item_label"))
+    if info.get("connected"):
+        return _component("ok", driver, current_item=info.get("current_item_label"))
+    # How far the connection got, without addresses or names: this row is public.
+    stage = (info.get("connection") or {}).get("stage")
+    detail = f"{driver}: {_EASYWORSHIP_DOWN[stage]}" if stage in _EASYWORSHIP_DOWN else driver
+    return _component("down", detail, current_item=info.get("current_item_label"))
+
+
+_EASYWORSHIP_DOWN = {
+    "not_paired": "service answering; this device is not paired (approve it in EasyWorship)",
+    "service_unreachable": "EasyWorship remote service not answering",
+    "not_found": "no EasyWorship server found",
+    "ambiguous": "several EasyWorship servers advertised; none chosen",
+    "connecting": "connecting",
+}
 
 
 def _mixer() -> dict:

@@ -448,7 +448,7 @@ class ServiceDirector:
                 ok = await easyworship_service.action(action.slide_op)
                 self._publish(
                     "slide",
-                    f"EasyWorship {action.slide_op} ({'ok' if ok else 'failed'})",
+                    f"EasyWorship {action.slide_op} ({_slide_outcome(ok, easyworship_service)})",
                     action,
                 )
 
@@ -565,3 +565,15 @@ class ServiceDirector:
 
 # Module-level singleton
 service_director = ServiceDirector()
+
+
+def _slide_outcome(ok: bool, service) -> str:
+    """``ok``, or what became of the command: ``not sent`` can be repeated,
+    ``uncertain`` means look at the screen first."""
+    if ok:
+        return "ok"
+    last = getattr(service, "last_result", None)
+    outcome = ((last() if callable(last) else None) or {}).get("outcome")
+    if not isinstance(outcome, str) or outcome in ("confirmed", "sent"):
+        return "failed"
+    return outcome.replace("_", " ")

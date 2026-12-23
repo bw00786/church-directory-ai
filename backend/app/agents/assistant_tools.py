@@ -603,7 +603,7 @@ async def easyworship_goto_slide(number: int) -> str:
         return _err("slide number must be >= 1")
     try:
         ok = await easyworship_service.goto_slide(number)
-        return _ok({"ok": ok, "slide": number})
+        return _ok({"ok": ok, "slide": number, "result": easyworship_service.last_result()})
     except Exception as e:
         return _err(str(e))
 

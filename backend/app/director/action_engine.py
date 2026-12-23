@@ -75,6 +75,30 @@ def _seconds_since(value, *, now_mono: float, now_wall: float) -> Optional[float
     return max(0.0, reference - number)
 
 
+class _Detail(str):
+    """What a dispatched action came to. ``executed`` is False when nothing
+    was sent, so the caller does not record an effect that never happened."""
+
+    executed = True
+
+
+def _slide_detail(what: str, ok: bool, service) -> str:
+    """``easyworship <what> (ok|failed|not sent|uncertain|suppressed)``.
+
+    "uncertain" still counts as executed: EasyWorship may have acted on it,
+    so it must not be proposed again as though it had not.
+    """
+    if ok:
+        return f"easyworship {what} (ok)"
+    last = getattr(service, "last_result", None)
+    result = (last() if callable(last) else None) or {}
+    outcome = result.get("outcome")
+    if not isinstance(outcome, str) or outcome in ("confirmed", "sent"):
+        outcome = "failed"
+    detail = _Detail(f"easyworship {what} ({outcome.replace('_', ' ')})")
+    detail.executed = outcome not in ("not_sent", "suppressed")
+    return detail
+
 class ActionEngine:
     """Validates, paces and dispatches DirectorActions to the real services."""
 
@@ -289,7 +313,9 @@ class ActionEngine:
             confidence=action.confidence,
             detail=detail,
         )
-        return ActionResult(action=action, approved=True, executed=True, detail=detail)
+        # A slide command that never left this app was not executed.
+        executed = getattr(detail, "executed", True)
+        return ActionResult(action=action, approved=True, executed=executed, detail=str(detail))
 
     async def _dispatch(self, action: DirectorAction) -> str:
         from app.cameras.service import camera_service
@@ -346,13 +372,13 @@ class ActionEngine:
             return f"preset {preset_id} on camera {camera_id} ({'ok' if ok else 'failed'})"
         if action.type == DirectorActionType.EASYWORSHIP_NEXT:
             ok = await easyworship_service.next_item()
-            return f"easyworship next_item ({'ok' if ok else 'failed'})"
+            return _slide_detail("next_item", ok, easyworship_service)
         if action.type == DirectorActionType.EASYWORSHIP_PREVIOUS:
             ok = await easyworship_service.previous_item()
-            return f"easyworship prev_item ({'ok' if ok else 'failed'})"
+            return _slide_detail("prev_item", ok, easyworship_service)
         if action.type == DirectorActionType.EASYWORSHIP_NEXT_SLIDE:
             ok = await easyworship_service.next_slide_in_item()
-            return f"easyworship next_slide ({'ok' if ok else 'failed'})"
+            return _slide_detail("next_slide", ok, easyworship_service)
         if action.type == DirectorActionType.EASYWORSHIP_SELECT:
             label = action.target
             if not label:
@@ -360,7 +386,7 @@ class ActionEngine:
             ok = await easyworship_service.select_item(label)
             if ok:
                 service_context.current_easyworship_item = label
-            return f"easyworship -> {label} ({'ok' if ok else 'failed'})"
+            return _slide_detail(f"-> {label}", ok, easyworship_service)
         if action.type == DirectorActionType.SERVICE_STATE_CHANGE:
             from app.domain.service_state import ServiceState
 

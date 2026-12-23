@@ -10,6 +10,26 @@ logger = get_logger(__name__)
 router = APIRouter(prefix="/easyworship", tags=["EasyWorship"])
 
 
+def _not_done(what: str) -> HTTPException:
+    """Why the command is not done, from the service's own record of it.
+
+    503: nothing was sent (no connection), so it is safe to send again.
+    409: held back as a repeat of a move EasyWorship has not confirmed.
+    502: sent and not confirmed, or the driver failed. Look at the screen
+    before repeating it.
+    """
+    result = easyworship_service.last_result() or {}
+    outcome = result.get("outcome", "failed")
+    detail = result.get("detail") or "EasyWorship command failed"
+    if outcome == "suppressed":
+        code = 409
+    elif outcome == "not_sent" and not easyworship_service.connected:
+        code = 503
+    else:
+        code = 502
+    return HTTPException(status_code=code, detail=f"{what} {outcome.replace('_', ' ')}: {detail}")
+
+
 @router.get("/status")
 async def status():
     """Connection state and last action."""
@@ -23,7 +43,7 @@ async def action(name: str):
         raise HTTPException(status_code=400, detail=f"unknown action: {name}")
     ok = await easyworship_service.action(name)
     if not ok:
-        raise HTTPException(status_code=502, detail="EasyWorship command failed")
+        raise _not_done(f"EasyWorship {name}")
     return {"ok": True, "action": name}
 
 
@@ -32,7 +52,7 @@ async def next_slide():
     """Advance to the next slide."""
     ok = await easyworship_service.next_slide()
     if not ok:
-        raise HTTPException(status_code=502, detail="EasyWorship command failed")
+        raise _not_done("EasyWorship next_slide")
     return {"ok": True}
 
 
@@ -41,7 +61,7 @@ async def previous_slide():
     """Go to the previous slide."""
     ok = await easyworship_service.previous_slide()
     if not ok:
-        raise HTTPException(status_code=502, detail="EasyWorship command failed")
+        raise _not_done("EasyWorship prev_slide")
     return {"ok": True}
 
 
@@ -50,7 +70,7 @@ async def select_item(label: str):
     """Go live on the service-plan item with this EasyWorship label."""
     ok = await easyworship_service.select_item(label)
     if not ok:
-        raise HTTPException(status_code=502, detail="EasyWorship item selection failed")
+        raise _not_done("EasyWorship item selection")
     return {"ok": True, "item": label}
 
 
@@ -61,5 +81,5 @@ async def goto_slide(number: int):
         raise HTTPException(status_code=400, detail="slide number must be >= 1")
     ok = await easyworship_service.goto_slide(number)
     if not ok:
-        raise HTTPException(status_code=502, detail="EasyWorship slide jump failed or unsupported")
+        raise _not_done("EasyWorship slide jump")
     return {"ok": True, "slide": number}

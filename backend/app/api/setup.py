@@ -35,7 +35,8 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
     {
         "ATEM_IP", "ATEM_RESOLVE_SUBNETS",
         "CAMERA_1_HOST", "CAMERA_1_USERNAME", "CAMERA_1_PASSWORD", "CAMERA_1_VISCA_PORT", "CAMERA_1_VISCA_UDP",
-        "EASYWORSHIP_REMOTE_HOST", "OLLAMA_BASE_URL",
+        "EASYWORSHIP_REMOTE_HOST", "EASYWORSHIP_REMOTE_PORT", "EASYWORSHIP_REMOTE_SERVER_NAME",
+        "OLLAMA_BASE_URL",
         "MGX_USB_DEVICE_NAME", "MGX_USB_ENABLED",
         "SLIDE_VERIFY_DEVICE", "API_HOST",
     }
@@ -376,7 +377,9 @@ async def _test_easyworship(req: TestRequest) -> dict:
         port = req.port or settings.easyworship_remote_port or 0
         if port:
             ok, detail = await _tcp_reachable(host, int(port), _timeout())
-            return {"ok": ok, "detail": f"EasyWorship remote {detail}"}
+            # A port that accepts a connection is not a paired session.
+            note = "; pairing is not checked by this test" if ok else ""
+            return {"ok": ok, "detail": f"EasyWorship remote {detail}{note}"}
     health = _health("easyworship")
     return {"ok": health.get("status") in ("ok", "mock"), "detail": health.get("detail", ""), "mock": health.get("status") == "mock"}
 

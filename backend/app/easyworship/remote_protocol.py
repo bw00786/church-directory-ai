@@ -30,11 +30,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import random
 import time
 import uuid
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Awaitable, Callable, Optional
+from typing import Callable, Optional, Union
 
 from app.config import settings
 from app.logging_config import get_logger
@@ -52,6 +53,44 @@ MAX_LINE_BYTES = 1024 * 1024
 _FAST_BACKOFF = (1.0, 1.5, 2.3, 3.4, 5.0)
 _FAST_PHASE_SECONDS = 180.0
 _SLOW_RETRY_SECONDS = 30.0
+# Each wait is stretched by up to this fraction so retries do not fall into step.
+_RETRY_JITTER = 0.2
+# A pairing request can raise a prompt on the EasyWorship machine, so the wait
+# between requests doubles up to this ceiling.
+_PAIR_RETRY_MAX_SECONDS = 120.0
+# Once one server has answered, how long to keep listening for others.
+_DISCOVERY_SETTLE_SECONDS = 0.75
+
+# What became of the last command handed to the socket.
+SEND_OK = "sent"
+SEND_NOT_SENT = "not_sent"  # nothing left this app
+SEND_UNCERTAIN = "uncertain"  # some or all of it may have reached EasyWorship
+
+# Where the address in use came from.
+SOURCE_PINNED = "pinned"  # EASYWORSHIP_REMOTE_HOST and _PORT, as written
+SOURCE_PINNED_HOST = "pinned_host"  # the pinned host; the port from its own advertisement
+SOURCE_MDNS = "mdns"  # found by discovery
+SOURCE_MDNS_NAME = "mdns_name"  # the pinned address stopped answering; the named server moved
+
+# What the last mDNS lookup came to.
+DISCOVERY_NOT_RUN = "not_run"
+DISCOVERY_OFF = "off"
+DISCOVERY_FOUND = "found"
+DISCOVERY_NONE = "none"  # nothing advertised
+DISCOVERY_NO_MATCH = "no_match"  # servers advertised, none of them the one configured
+DISCOVERY_AMBIGUOUS = "ambiguous"  # several fit: none chosen
+
+PAIRED = "paired"
+PAIR_NOT_CONNECTED = "not_connected"
+PAIR_REQUESTED = "awaiting_answer"  # request sent; EasyWorship has not answered
+PAIR_NOT_PAIRED = "not_paired"  # EasyWorship answered: not approved (yet, or denied)
+
+_DISCOVERY_ERRORS = {
+    DISCOVERY_OFF: "no address configured and discovery is off",
+    DISCOVERY_NONE: "no EasyWorship remote server is advertised on the network",
+    DISCOVERY_NO_MATCH: "the configured EasyWorship server is not among those advertised",
+    DISCOVERY_AMBIGUOUS: "several EasyWorship servers are advertised; none chosen",
+}
 
 # Service action name -> protocol action(s).
 _SIMPLE_ACTIONS = {
@@ -96,6 +135,40 @@ class EWState:
     def as_dict(self) -> dict:
         return asdict(self)
 
+    def forget_position(self) -> None:
+        """What is live is not known while the link is down."""
+        self.pres_no = self.slide_no = self.pres_rowid = self.slide_rowid = None
+        self.imagehash = self.liverev = None
+        self.updated_at = None
+
+
+@dataclass(frozen=True)
+class EWServer:
+    """An EasyWorship remote server as advertised over mDNS."""
+
+    host: str
+    port: int
+    name: str
+    hostname: str = ""
+
+
+def _fold(text: Optional[str]) -> str:
+    return (text or "").strip().lower()
+
+
+def _short_hostname(text: Optional[str]) -> str:
+    """``WORSHIP-PC.local.`` -> ``worship-pc``."""
+    name = _fold(text).rstrip(".")
+    return name[: -len(".local")] if name.endswith(".local") else name
+
+
+def _same_host(wanted: str, server: EWServer) -> bool:
+    """Is ``server`` the machine the operator pinned (by address or by name)?"""
+    return _fold(wanted) == _fold(server.host) or _short_hostname(wanted) in {
+        _short_hostname(server.hostname),
+        _fold(server.name),
+    }
+
 
 def _load_or_create_uid() -> str:
     """Stable pairing identity: configured value, else a UUID persisted to disk
@@ -116,48 +189,86 @@ def _load_or_create_uid() -> str:
         return str(uuid.uuid4())
 
 
-async def discover_easyworship(
-    timeout: float, server_name: Optional[str] = None
-) -> Optional[tuple[str, int, str]]:
-    """Find an EasyWorship remote server via mDNS. Returns (host, port, name)
-    or None. Requires the optional ``zeroconf`` package."""
-    try:
-        from zeroconf import IPVersion, ServiceStateChange
-        from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
-    except ImportError:
-        logger.info("zeroconf not installed; EasyWorship mDNS discovery unavailable")
-        return None
+class _Advertised:
+    """The servers an mDNS browse turns up, resolved to addresses."""
 
-    loop = asyncio.get_running_loop()
-    found: asyncio.Future = loop.create_future()
-    aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+    def __init__(self, zeroconf, service_info, added) -> None:  # noqa: ANN001
+        self._zeroconf = zeroconf
+        self._service_info = service_info  # AsyncServiceInfo, or a stand-in
+        self._added = added  # ServiceStateChange.Added
+        self.found: dict[str, EWServer] = {}
+        self.first = asyncio.Event()
+        self._lookups: set[asyncio.Task] = set()
 
-    async def _resolve(name: str) -> None:
-        info = AsyncServiceInfo(MDNS_SERVICE_TYPE, name)
-        if not await info.async_request(aiozc.zeroconf, 3000):
+    def on_change(self, zeroconf, service_type, name, state_change) -> None:  # noqa: ANN001
+        if state_change is self._added:
+            task = asyncio.ensure_future(self._resolve(name))
+            self._lookups.add(task)
+            task.add_done_callback(self._lookups.discard)
+
+    async def _resolve(self, name: str) -> None:
+        info = self._service_info(MDNS_SERVICE_TYPE, name)
+        if not await info.async_request(self._zeroconf, 3000):
             return
         addresses = info.parsed_addresses()
         if not addresses or not info.port:
             return
         display = name.replace("." + MDNS_SERVICE_TYPE, "")
-        if server_name and display.strip().lower() != server_name.strip().lower():
-            logger.info("Ignoring EasyWorship server (name mismatch)", server=display)
-            return
-        if not found.done():
-            found.set_result((addresses[0], int(info.port), display))
+        self.found[name] = EWServer(addresses[0], int(info.port), display, info.server or "")
+        self.first.set()
 
-    def _on_change(zeroconf, service_type, name, state_change) -> None:  # noqa: ANN001
-        if state_change is ServiceStateChange.Added:
-            asyncio.ensure_future(_resolve(name))
+    def servers(self) -> list[EWServer]:
+        return sorted(self.found.values(), key=lambda server: (server.name, server.host))
 
-    browser = AsyncServiceBrowser(aiozc.zeroconf, MDNS_SERVICE_TYPE, handlers=[_on_change])
+    def cancel(self) -> None:
+        for task in list(self._lookups):
+            task.cancel()
+
+
+async def discover_servers(
+    timeout: float, settle: float = _DISCOVERY_SETTLE_SECONDS
+) -> list[EWServer]:
+    """Every EasyWorship remote server advertised over mDNS, by name.
+
+    Waits up to ``timeout`` for the first, then ``settle`` longer for any
+    others, so that two servers on one network are seen as two. Read-only.
+    Requires the optional ``zeroconf`` package; without it the list is empty.
+    """
     try:
-        return await asyncio.wait_for(found, timeout)
-    except asyncio.TimeoutError:
-        return None
+        from zeroconf import IPVersion, ServiceStateChange
+        from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
+    except ImportError:
+        logger.debug("zeroconf not installed; EasyWorship mDNS discovery unavailable")
+        return []
+
+    aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+    seen = _Advertised(aiozc.zeroconf, AsyncServiceInfo, ServiceStateChange.Added)
+    browser = AsyncServiceBrowser(aiozc.zeroconf, MDNS_SERVICE_TYPE, handlers=[seen.on_change])
+    try:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(seen.first.wait(), timeout)
+        if seen.found:
+            await asyncio.sleep(min(settle, timeout))
+        return seen.servers()
     finally:
+        seen.cancel()
         await browser.async_cancel()
         await aiozc.async_close()
+
+
+async def discover_easyworship(
+    timeout: float, server_name: Optional[str] = None
+) -> Optional[tuple[str, int, str]]:
+    """Find an EasyWorship remote server via mDNS. Returns (host, port, name)
+    or None. With ``server_name`` only that server counts; without it, the
+    first by name. For the setup wizard: the driver itself uses
+    :func:`discover_servers` and refuses to choose among several."""
+    servers = await discover_servers(timeout)
+    if server_name:
+        servers = [server for server in servers if _fold(server.name) == _fold(server_name)]
+    if not servers:
+        return None
+    return servers[0].host, servers[0].port, servers[0].name
 
 
 class RemoteProtocolDriver(EasyWorshipDriver):
@@ -180,12 +291,21 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         connect_timeout: float = 5.0,
         pair_timeout: float = 5.0,
         pair_retry_seconds: float = 10.0,
+        pair_retry_max_seconds: float = _PAIR_RETRY_MAX_SECONDS,
         discovery_seconds: Optional[float] = None,
         backoff: tuple[float, ...] = _FAST_BACKOFF,
         slow_retry_seconds: float = _SLOW_RETRY_SECONDS,
     ):
-        self.host = host or settings.easyworship_remote_host
-        self.port = port or settings.easyworship_remote_port
+        # What the operator pinned. Discovery never replaces it with a
+        # different machine; see _resolve_address.
+        self._pinned_host: Optional[str] = host or settings.easyworship_remote_host or None
+        self._pinned_port: Optional[int] = port or settings.easyworship_remote_port or None
+        # The address in use: the pinned one, or what discovery supplied.
+        self.host: Optional[str] = self._pinned_host
+        self.port: Optional[int] = self._pinned_port
+        self.endpoint_source: Optional[str] = (
+            SOURCE_PINNED if self._pinned_host and self._pinned_port else None
+        )
         self.server_name = server_name or settings.easyworship_remote_server_name
         self.device_name = (device_name or settings.easyworship_remote_device_name)[:64]
         self._uid = uid
@@ -193,6 +313,7 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         self._connect_timeout = connect_timeout
         self._pair_timeout = pair_timeout
         self._pair_retry_seconds = pair_retry_seconds
+        self._pair_retry_max_seconds = max(pair_retry_max_seconds, pair_retry_seconds)
         self._discovery_seconds = (
             settings.easyworship_remote_discovery_seconds
             if discovery_seconds is None
@@ -215,7 +336,21 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         self._retry_started_at: Optional[float] = None
         self._retry_attempts = 0
         self.reconnect_count = 0
-        self._discovered = False
+        self._next_retry_at: Optional[float] = None
+        # Sanitized: a category and an exception type, never an address.
+        self.last_error: Optional[str] = None
+        self.last_send: str = SEND_NOT_SENT
+        self.pair_requests = 0
+        self._pair_refused = False
+        self._pinned_failed = False
+        self._discovery = DISCOVERY_NOT_RUN
+        self._discovered_at: Optional[float] = None
+        self._servers_seen: list[EWServer] = []
+        # mDNS name of the server in use, and of the one last paired with.
+        self._server_in_use: Optional[str] = None
+        self._paired_server: Optional[str] = None
+        # Things already warned about in this outage; cleared on pairing.
+        self._warned: set[str] = set()
 
     # -- identity / addressing -----------------------------------------------
     @property
@@ -225,18 +360,95 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         return self._uid
 
     async def _resolve_address(self) -> bool:
-        if self.host and self.port:
-            return True
-        if self._discovery_seconds <= 0:
+        """Settle ``host``/``port`` for the next attempt.
+
+        A pinned address is never replaced by a different machine. Discovery
+        supplies only what was left unpinned, or follows the *named* server
+        once the pinned address has stopped answering (its lease moved).
+        """
+        if self._pinned_host and self._pinned_port:
+            return await self._resolve_pinned()
+        if self.endpoint_source and self.host and self.port:
+            return True  # found earlier and not yet contradicted
+        server = await self._discover(at_pinned_host=True)
+        if server is None:
             return False
-        result = await discover_easyworship(self._discovery_seconds, self.server_name)
-        if result is None:
-            logger.warning("No EasyWorship remote server discovered via mDNS")
-            return False
-        self.host, self.port, name = result
-        self._discovered = True
-        logger.info("Discovered EasyWorship server", server=name, host=self.host, port=self.port)
+        self._use(server, SOURCE_PINNED_HOST if self._pinned_host else SOURCE_MDNS)
         return True
+
+    async def _resolve_pinned(self) -> bool:
+        self.host, self.port = self._pinned_host, self._pinned_port
+        self.endpoint_source, self._server_in_use = SOURCE_PINNED, None
+        if self._pinned_failed and self.server_name:
+            moved = await self._discover(at_pinned_host=False)
+            if moved is not None and (moved.host, moved.port) != (self.host, self.port):
+                self._warn_once(
+                    "moved",
+                    "The pinned EasyWorship address is not answering; following the named "
+                    "server to where it is advertised now. Update EASYWORSHIP_REMOTE_HOST.",
+                    server=moved.name,
+                )
+                self._use(moved, SOURCE_MDNS_NAME)
+        return True
+
+    def _use(self, server: EWServer, source: str) -> None:
+        if source != SOURCE_PINNED_HOST:
+            self.host = server.host
+        self.port = server.port
+        self.endpoint_source = source
+        self._server_in_use = server.name
+        logger.info(
+            "EasyWorship server chosen",
+            server=server.name,
+            host=self.host,
+            port=self.port,
+            source=source,
+        )
+
+    async def _discover(self, *, at_pinned_host: bool) -> Optional[EWServer]:
+        if self._discovery_seconds <= 0:
+            self._discovery = DISCOVERY_OFF
+            return None
+        self._servers_seen = await discover_servers(self._discovery_seconds)
+        self._discovered_at = time.monotonic()
+        chosen, self._discovery = self._select(self._servers_seen, at_pinned_host)
+        if chosen is None:
+            self._warn_once(
+                f"discovery:{self._discovery}",
+                "EasyWorship remote server not resolved via mDNS",
+                result=self._discovery,
+                advertised=len(self._servers_seen),
+            )
+        return chosen
+
+    def _select(
+        self, servers: list[EWServer], at_pinned_host: bool
+    ) -> tuple[Optional[EWServer], str]:
+        if not servers:
+            return None, DISCOVERY_NONE
+        wanted = [server for server in servers if self._is_wanted(server, at_pinned_host)]
+        if not wanted:
+            return None, DISCOVERY_NO_MATCH
+        if len(wanted) > 1:
+            # Several fit. The one paired with last time is the same service;
+            # failing that, commands are not sent to a guess.
+            wanted = [server for server in wanted if server.name == self._paired_server]
+            if len(wanted) != 1:
+                return None, DISCOVERY_AMBIGUOUS
+        return wanted[0], DISCOVERY_FOUND
+
+    def _is_wanted(self, server: EWServer, at_pinned_host: bool) -> bool:
+        if self.server_name and _fold(server.name) != _fold(self.server_name):
+            return False
+        if at_pinned_host and self._pinned_host:
+            return _same_host(self._pinned_host, server)
+        return True
+
+    def _warn_once(self, key: str, message: str, **fields) -> None:
+        """One warning per outage for each kind of trouble; debug after that."""
+        log = logger.debug if key in self._warned else logger.warning
+        self._warned.add(key)
+        log(message, **fields)
 
     # -- lifecycle -----------------------------------------------------------
     async def connect(self) -> bool:
@@ -273,6 +485,8 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         was_paired = self.state.paired
         self.state.connected = False
         self.state.paired = False
+        self.state.forget_position()
+        self._pair_refused = False
         self._paired_event.clear()
         if was_paired:
             self.reconnect_count += 1
@@ -281,43 +495,46 @@ class RemoteProtocolDriver(EasyWorshipDriver):
     async def _supervise(self) -> None:
         """Connect, pair, and stay connected; reconnect with backoff on loss."""
         while not self._closing:
-            ok = await self._open_once()
-            if ok:
-                self._retry_attempts = 0
-                self._retry_started_at = None
-                # Block until the reader ends (socket closed / error).
-                if self._reader_task is not None:
-                    try:
-                        await self._reader_task
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception:
-                        pass
-                if self._heartbeat_task is not None:
-                    self._heartbeat_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await self._heartbeat_task
-                    self._heartbeat_task = None
-                await self._close_socket()
+            if await self._open_once():
+                await self._run_session()
                 if self._closing:
                     return
-                logger.warning("EasyWorship remote connection lost; reconnecting")
-            await asyncio.sleep(self._next_delay())
+                self._warn_once("lost", "EasyWorship remote connection lost; reconnecting")
+            delay = self._next_delay()
+            self._next_retry_at = time.monotonic() + delay
+            await asyncio.sleep(delay)
+
+    async def _run_session(self) -> None:
+        """Stay with the open socket until its reader ends, then tidy up."""
+        if self._reader_task is not None:
+            with contextlib.suppress(Exception):
+                await self._reader_task
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._heartbeat_task
+            self._heartbeat_task = None
+        await self._close_socket()
 
     def _next_delay(self) -> float:
+        """The wait before the next attempt. It grows until a session has
+        *paired*: a socket that opens and is dropped unpaired must not be
+        retried at full speed, each try raising a prompt in EasyWorship."""
         now = time.monotonic()
         if self._retry_started_at is None:
             self._retry_started_at = now
         idx = min(self._retry_attempts, len(self._backoff) - 1)
         self._retry_attempts += 1
-        if now - self._retry_started_at > _FAST_PHASE_SECONDS:
-            return self._slow_retry_seconds
-        return self._backoff[idx]
+        slow = now - self._retry_started_at > _FAST_PHASE_SECONDS
+        delay = self._slow_retry_seconds if slow else self._backoff[idx]
+        # Timing only, not a secret.
+        return delay * (1.0 + random.random() * _RETRY_JITTER)  # nosec B311
 
     async def _open_once(self) -> bool:
-        if not await self._resolve_address():
-            return False
         try:
+            if not await self._resolve_address():
+                self.last_error = _DISCOVERY_ERRORS.get(self._discovery, "no address to connect to")
+                return False
             self._reader, self._writer = await asyncio.wait_for(
                 # EasyWorship status lines carry full schedules; the default 64 KiB
                 # StreamReader limit would raise LimitOverrunError and drop the link.
@@ -325,14 +542,11 @@ class RemoteProtocolDriver(EasyWorshipDriver):
                 self._connect_timeout,
             )
         except Exception as e:
-            logger.warning("EasyWorship remote connect failed", host=self.host, port=self.port, error=str(e))
-            self._reader = self._writer = None
-            if self._discovered:
-                # A DHCP lease change moves the PC (and the announced port): rediscover next time.
-                self.host = self.port = None
-                self._discovered = False
+            self._connect_failed(e)
             return False
 
+        self._pinned_failed = self._pinned_failed and self.endpoint_source != SOURCE_PINNED
+        self.last_error = None
         self.state.connected = True
         self._notify()
         self._reader_task = asyncio.create_task(self._read_loop())
@@ -343,29 +557,76 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         except asyncio.TimeoutError:
             # Still TCP-connected: leave the reader running so a later
             # approval on the EasyWorship machine can pair us.
-            logger.warning(
+            self.last_error = "not paired: approve this device with the Remote button in EasyWorship"
+            self._warn_once(
+                "unpaired",
                 "EasyWorship remote connected but not paired yet -- approve the pairing "
                 "request via the Remote button in EasyWorship",
                 device_name=self.device_name,
             )
         return True
 
+    def _connect_failed(self, error: Exception) -> None:
+        # The exception text can carry the address; its type is enough.
+        self.last_error = f"connect failed: {type(error).__name__}"
+        self._warn_once(
+            "connect",
+            "EasyWorship remote connect failed",
+            host=self.host,
+            port=self.port,
+            source=self.endpoint_source,
+            error=type(error).__name__,
+        )
+        self._reader = self._writer = None
+        if self.endpoint_source == SOURCE_PINNED:
+            self._pinned_failed = True
+            return
+        # A DHCP lease change moves the PC (and the announced port): what
+        # discovery supplied is dropped and looked up again next time. What
+        # the operator pinned stays.
+        self.host, self.port = self._pinned_host, self._pinned_port
+        self.endpoint_source = self._server_in_use = None
+
     # -- transport -------------------------------------------------------------
-    async def _send(self, payload: dict) -> bool:
+    async def _write(self, payload: dict) -> str:
+        """Hand one message to the socket; say what became of it."""
         if self._writer is None:
-            return False
+            return SEND_NOT_SENT
         try:
             self._writer.write((json.dumps(payload) + "\r\n").encode("latin-1", errors="replace"))
             await self._writer.drain()
-            return True
         except Exception as e:
-            logger.warning("EasyWorship remote send failed", error=str(e))
-            return False
+            # Some of it may be on the wire: this is not "nothing happened".
+            logger.warning("EasyWorship remote send failed", error=type(e).__name__)
+            return SEND_UNCERTAIN
+        return SEND_OK
+
+    async def _send(self, payload: dict) -> bool:
+        return await self._write(payload) == SEND_OK
 
     async def _send_command(self, action: str) -> bool:
         return await self._send({"action": action, "requestrev": self.state.requestrev})
 
+    async def _deliver(self, *messages: Union[str, dict]) -> bool:
+        """Send a command's messages in order and record what became of the
+        command in ``last_send``. Nothing is sent, and nothing is queued for
+        later, unless the session is paired now."""
+        if not self.state.paired:
+            self.last_send = SEND_NOT_SENT
+            return False
+        for index, message in enumerate(messages):
+            if isinstance(message, str):
+                message = {"action": message, "requestrev": self.state.requestrev}
+            outcome = await self._write(message)
+            if outcome != SEND_OK:
+                # Once any part has gone, EasyWorship may have acted on it.
+                self.last_send = SEND_UNCERTAIN if index else outcome
+                return False
+        self.last_send = SEND_OK
+        return True
+
     async def _send_pair_request(self) -> bool:
+        self.pair_requests += 1
         return await self._send(
             {
                 "action": "connect",
@@ -378,17 +639,23 @@ class RemoteProtocolDriver(EasyWorshipDriver):
 
     async def _heartbeat_loop(self) -> None:
         last_heartbeat = last_pair_retry = time.monotonic()
+        pair_wait = self._pair_retry_seconds
+        tick = min(1.0, self._pair_retry_seconds, self._heartbeat_seconds)
         while True:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(tick)
             if self._writer is None:
                 return
             now = time.monotonic()
             if self.state.paired:
+                pair_wait = self._pair_retry_seconds
                 if now - last_heartbeat >= self._heartbeat_seconds:
                     last_heartbeat = now
                     await self._send_command("heartbeat")
-            elif now - last_pair_retry >= self._pair_retry_seconds:
+            elif now - last_pair_retry >= pair_wait:
+                # Ask again, less and less often: each request can prompt the
+                # operator at the EasyWorship machine.
                 last_pair_retry = now
+                pair_wait = min(pair_wait * 2, self._pair_retry_max_seconds)
                 await self._send_pair_request()
 
     async def _read_loop(self) -> None:
@@ -403,20 +670,11 @@ class RemoteProtocolDriver(EasyWorshipDriver):
                     return
                 except asyncio.IncompleteReadError:
                     return
-                line = raw.decode("latin-1").strip()
-                if not line:
-                    continue
-                try:
-                    message = json.loads(line)
-                except json.JSONDecodeError:
-                    logger.warning("EasyWorship remote sent non-JSON line", line=line[:120])
-                    continue
-                if isinstance(message, dict):
+                message = _decode_line(raw)
+                if message is not None:
                     await self._handle_message(message)
         except (ConnectionError, OSError) as e:
-            logger.warning("EasyWorship remote read error", error=str(e))
-        except asyncio.CancelledError:
-            raise
+            logger.warning("EasyWorship remote read error", error=type(e).__name__)
 
     async def _handle_message(self, message: dict) -> None:
         action = message.get("action")
@@ -427,18 +685,10 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             self.state.requestrev = str(rev)
 
         if action == "notPaired":
-            if self.state.paired:
-                logger.warning("EasyWorship revoked pairing")
-            self.state.paired = False
-            self._paired_event.clear()
-            self._notify()
+            self._on_not_paired()
             return  # never heartbeat an unpaired session (EW rejects it)
         if action == "paired":
-            if not self.state.paired:
-                logger.info("Paired with EasyWorship", host=self.host, port=self.port)
-            self.state.paired = True
-            self._paired_event.set()
-            self._notify()
+            self._on_paired()
         elif action == "status":
             self._apply_status(message)
             self._notify()
@@ -446,6 +696,30 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             logger.debug("Unknown EasyWorship remote action", action=action)
 
         await self._send_command("heartbeat")
+
+    def _on_not_paired(self) -> None:
+        if self.state.paired:
+            logger.warning("EasyWorship revoked pairing")
+        self.state.paired = False
+        self._pair_refused = True
+        self.last_error = "not paired: approve this device with the Remote button in EasyWorship"
+        self._paired_event.clear()
+        self._notify()
+
+    def _on_paired(self) -> None:
+        if not self.state.paired:
+            logger.info("Paired with EasyWorship", host=self.host, port=self.port)
+        self.state.paired = True
+        self._pair_refused = False
+        self._paired_server = self._server_in_use
+        self.last_error = None
+        # The outage is over: retry pacing and its warnings start afresh.
+        self._retry_attempts = 0
+        self._retry_started_at = None
+        self._next_retry_at = None
+        self._warned.clear()
+        self._paired_event.set()
+        self._notify()
 
     def _apply_status(self, m: dict) -> None:
         s = self.state
@@ -495,38 +769,93 @@ class RemoteProtocolDriver(EasyWorshipDriver):
     def supports_confirmation(self) -> bool:
         return True
 
+    # -- diagnostics -----------------------------------------------------------
+    def pairing_state(self) -> str:
+        if self.state.paired:
+            return PAIRED
+        if not self.state.connected:
+            return PAIR_NOT_CONNECTED
+        return PAIR_NOT_PAIRED if self._pair_refused else PAIR_REQUESTED
+
+    def stage(self) -> str:
+        """How far the connection got: ``paired``, ``not_paired`` (the service
+        answers; this device is not approved), ``service_unreachable`` (an
+        address is known; nothing accepts the connection), ``ambiguous``,
+        ``not_found``, or ``connecting``."""
+        if self.state.paired:
+            return PAIRED
+        if self.state.connected:
+            return PAIR_NOT_PAIRED
+        if self.host and self.port:
+            return "service_unreachable" if self.last_error else "connecting"
+        if self._discovery == DISCOVERY_AMBIGUOUS:
+            return DISCOVERY_AMBIGUOUS
+        return "connecting" if self._discovery == DISCOVERY_NOT_RUN else "not_found"
+
+    def connection_info(self) -> dict:
+        """Address, discovery, service and pairing, each on its own.
+
+        Holds LAN addresses and host names: for the authenticated API only,
+        never for the public readiness rows.
+        """
+        now = time.monotonic()
+        return {
+            "stage": self.stage(),
+            "host": self.host,
+            "port": self.port,
+            "endpoint_source": self.endpoint_source,
+            "pinned_host": self._pinned_host,
+            "pinned_port": self._pinned_port,
+            "wanted_server_name": self.server_name,
+            "server_name": self._server_in_use,
+            "discovery": {
+                "enabled": self._discovery_seconds > 0,
+                "result": self._discovery,
+                "age_seconds": _age(now, self._discovered_at),
+                "servers": [asdict(server) for server in self._servers_seen],
+            },
+            "service_answering": self.state.connected,
+            "pairing": self.pairing_state(),
+            "pair_requests": self.pair_requests,
+            "last_error": self.last_error,
+            "reconnect_count": self.reconnect_count,
+            "retry_attempts": self._retry_attempts,
+            "next_retry_in": None if self.state.connected else _until(now, self._next_retry_at),
+        }
+
+    def ensure_supervised(self) -> None:
+        """Make sure the reconnect loop is running, without waiting for it."""
+        self._closing = False
+        if self._supervisor_task is None or self._supervisor_task.done():
+            self._supervisor_task = asyncio.create_task(self._supervise())
+
     # -- commands --------------------------------------------------------------
     async def send_action(self, action: str) -> bool:
-        if not self.state.paired:
-            if self.state.connected:
-                await self._send_pair_request()
-            logger.warning("EasyWorship remote not paired; action dropped", action=action)
-            return False
         if action in _OVERLAY_ACTIONS:
             return await self._toggle_overlay(action)
         steps = _SIMPLE_ACTIONS.get(action)
         if not steps:
             logger.warning("No EasyWorship remote mapping for action", action=action)
+            self.last_send = SEND_NOT_SENT
             return False
-        for step in steps:
-            if not await self._send_command(step):
-                return False
-        return True
+        if not self.state.paired:
+            # No pairing request from here: a command is not a reason to
+            # prompt the operator at the EasyWorship machine again.
+            logger.warning("EasyWorship remote not paired; action dropped", action=action)
+        return await self._deliver(*steps)
 
     async def goto_schedule(self, number: int) -> bool:
         """Select schedule item ``number`` (1-based) and send its first slide live."""
         if number < 1:
+            self.last_send = SEND_NOT_SENT
             return False
-        if not self.state.paired:
-            return False
-        return await self._send_command(f"gotoSchedule {number}") and await self._send_command(
-            "gotoStartPresentation"
-        )
+        return await self._deliver(f"gotoSchedule {number}", "gotoStartPresentation")
 
     async def goto_slide(self, number: int) -> bool:
-        if number < 1 or not self.state.paired:
+        if number < 1:
+            self.last_send = SEND_NOT_SENT
             return False
-        return await self._send_command(f"gotoSlide {number}")
+        return await self._deliver(f"gotoSlide {number}")
 
     async def set_overlays(
         self,
@@ -537,8 +866,6 @@ class RemoteProtocolDriver(EasyWorshipDriver):
     ) -> bool:
         """Set overlay flags explicitly. Logo and black are mutually exclusive in
         EasyWorship; the full current status must be echoed back."""
-        if not self.state.paired:
-            return False
         s = self.state
         new_logo, new_black, new_clear = s.logo, s.black, s.clear
         if logo is not None:
@@ -567,8 +894,29 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             "permissions": s.permissions,
             "requestrev": s.requestrev,
         }
-        return await self._send(payload)
+        return await self._deliver(payload)
 
     async def _toggle_overlay(self, which: str) -> bool:
         current = getattr(self.state, which)
         return await self.set_overlays(**{which: not current})
+
+
+def _decode_line(raw: bytes) -> Optional[dict]:
+    """One protocol line as a message, or None if it is not one."""
+    line = raw.decode("latin-1").strip()
+    if not line:
+        return None
+    try:
+        message = json.loads(line)
+    except json.JSONDecodeError:
+        logger.warning("EasyWorship remote sent non-JSON line", line=line[:120])
+        return None
+    return message if isinstance(message, dict) else None
+
+
+def _age(now: float, then: Optional[float]) -> Optional[float]:
+    return None if then is None else round(now - then, 1)
+
+
+def _until(now: float, then: Optional[float]) -> Optional[float]:
+    return None if then is None else round(max(0.0, then - now), 1)

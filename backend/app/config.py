@@ -399,6 +399,11 @@ class Settings(BaseSettings):
     # (pres_no/slide_no) and report failure if it never takes effect.
     easyworship_confirm_actions: bool = True
     easyworship_confirm_timeout_seconds: float = 1.5
+    # After a next/previous that EasyWorship did not confirm, the same move is
+    # not sent again for this long, unless EasyWorship reports its position
+    # first: if the first one did take effect, a second skips a slide.
+    # 0 turns the hold off.
+    easyworship_repeat_guard_seconds: float = 5.0
     # Schedule items in EasyWorship that precede the first service-plan item
     # (e.g. 1 for a standalone countdown slide at the top of the schedule).
     easyworship_schedule_offset: int = 0
