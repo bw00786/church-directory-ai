@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict
 
 from app.config import settings
 from app.logging_config import get_logger
+from app.vision.input_states import STATE_CONNECTING, STATE_DISABLED, STATE_READY
 
 logger = get_logger(__name__)
 
@@ -189,6 +190,43 @@ def _slide_verification() -> dict:
     return _component("ok", "verifying")
 
 
+def _vision() -> dict:
+    if not settings.vision_enabled:
+        return _component("off", "disabled")
+    from app.vision.frame_capture import frame_capture
+
+    return _vision_component(frame_capture.status())
+
+
+# /health/ready is readable without an API key: it reports each input's
+# condition, not where the camera is. Endpoints and error text are on the
+# authenticated GET /api/director/ai/status.
+_PUBLIC_INPUT_FIELDS = ("state", "healthy", "source", "resolution", "fps", "age", "failure", "reconnects")
+
+
+def _vision_component(inputs: Dict[str, dict]) -> dict:
+    """Readiness of the vision inputs: ``ok`` only when every enabled input is
+    delivering fresh frames, ``down`` when none is. A started capture task or
+    an open connection does not count; a decoded frame inside the age limit does."""
+    states = {tag: info.get("state") for tag, info in inputs.items()}
+    active = {tag: state for tag, state in states.items() if state != STATE_DISABLED}
+    public = {tag: {key: info[key] for key in _PUBLIC_INPUT_FIELDS if key in info} for tag, info in inputs.items()}
+    if not active:
+        return _component("degraded", "vision enabled but no input is configured", inputs=public)
+    waiting = sorted(f"{tag} {state}" for tag, state in active.items() if state != STATE_READY)
+    ready = len(active) - len(waiting)
+    detail = "; ".join([f"{ready}/{len(active)} inputs ready"] + ([", ".join(waiting)] if waiting else []))
+    return _component(_vision_status(ready, list(active.values())), detail, inputs=public)
+
+
+def _vision_status(ready: int, states: list) -> str:
+    if ready == len(states):
+        return "ok"
+    if ready or set(states) == {STATE_CONNECTING}:
+        return "degraded"  # partly working, or still inside the startup grace
+    return "down"
+
+
 def _voice() -> dict:
     from app.voice.service import get_voice_service
 
@@ -234,6 +272,7 @@ PROBES: Dict[str, Callable[[], dict]] = {
     "ollama": _ollama,
     "ai_director": _ai_director,
     "slide_verification": _slide_verification,
+    "vision": _vision,
     "voice": _voice,
 }
 

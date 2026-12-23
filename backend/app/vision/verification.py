@@ -9,7 +9,9 @@ result:
 - ``subject_absent`` no person yet — re-checked at 1 Hz up to the wait window
                     (empty-stage caveat: a walk-up must not hard-fail immediately)
 - ``pending``        transient state during the subject wait
-- ``unverified``     no frame available (feeds the consecutive-unverified ladder)
+- ``unverified``     no fresh frame available: none yet, or the newest is older
+                    than ``VISION_STALL_SECONDS`` (feeds the consecutive-unverified
+                    ladder; a stale picture never verifies a move)
 
 On ``bad_framing``/black while the camera is on **preview**, a pending
 ATEM cut/auto to it is blocked for ``PTZ_BLOCK_SECONDS`` unless the operator
@@ -95,9 +97,9 @@ class PtzVerifier:
     def _observe(self, role: str, camera_id: int, on_program: bool) -> Optional[VisionObservation]:
         """Blocking: runs the person detector. Call via :meth:`_observe_async`."""
         tag = f"camera_{camera_id}"
-        frame, _ = frame_capture.get_frame(tag)
+        frame, _ = frame_capture.get_fresh_frame(tag)
         if frame is None and on_program:
-            frame, _ = frame_capture.get_frame("program")
+            frame, _ = frame_capture.get_fresh_frame("program")
         if frame is None:
             return None
         obs, _ = analyze(frame, roi_for_role(role), self._get_detector(), None)

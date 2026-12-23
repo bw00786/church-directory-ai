@@ -37,6 +37,11 @@ class VisionObservation(BaseModel):
     subject_dx: float = 0.0                 # normalized offset from ROI center
     subject_dy: float = 0.0
     frame_health: str = "ok"               # ok | black | frozen | no_frame
+    # Which frame this was derived from. A frame older than VISION_STALL_SECONDS
+    # is not analysed: frame_health is "no_frame" and ``stale`` is True.
+    frame_sequence: Optional[int] = None
+    frame_age: Optional[float] = None       # seconds since the source produced it
+    stale: bool = False
     confidence: float = 0.0
     timestamp: datetime = Field(default_factory=_utcnow)
 

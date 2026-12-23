@@ -7,6 +7,54 @@ with `git tag vX.Y.Z && git push --tags` to run the release workflow.
 
 ## Unreleased
 
+### Camera vision capture (work order WO-CD-2026-12-22, part 1)
+
+Follows the December 22 diagnostics, in which Camera 1 gave the vision layer
+no usable frame (92 snapshot requests answered 401, then an empty image) and
+the program and slides captures were opened with comment text as the device
+name. See [docs/vision-capture.md](docs/vision-capture.md), which also holds
+the on-site acceptance checklist.
+
+- **RTSP camera source.** `CAMERA_<n>_RTSP_URL` (now read from `.env`, not
+  only the process environment) or `cameras[].rtsp_url` feeds the named
+  `camera_<id>` input that perception and PTZ verification use. New per-camera
+  source mode: `cameras[].vision_source` / `VISION_CAMERA_SOURCE` =
+  `auto` | `rtsp` | `snapshot` | `disabled`. No automatic fallback from RTSP to
+  snapshot.
+- **One owner per stream.** A supervised worker per camera stream drains it at
+  the camera's rate, publishes the newest frame, and reconnects with a 2-30 s
+  backoff. The legacy `VisionManager` reads the same owner, and `main.py` now
+  runs the same manager instance the API uses instead of a second one.
+- **Real frame freshness.** A frame's age is counted from when the source
+  produced it; a cached frame is never re-stamped. Frames older than
+  `VISION_STALL_SECONDS` are not evidence for perception, PTZ verification,
+  the semantic check or slide OCR. Observations carry `frame_sequence`,
+  `frame_age` and `stale`.
+- **Snapshot source.** HTTP Digest (was Basic), no redirects, responses
+  classified (`auth_failed`, `empty_response`, `invalid_mime`,
+  `invalid_image`, ...), a cooldown after rejected credentials, and the
+  camera's HTTP port honoured in the default URL.
+- **Readiness.** Inputs report `connecting` / `ready` / `degraded` /
+  `reconnecting` / `stale` / `auth_failed` / `empty_response` / `failed` /
+  `disabled`; an input that never delivers now alerts after a startup grace.
+  New `vision` row in `/health/ready` and in the operator's system status.
+- **Configuration.** Blank or comment-only `VISION_PROGRAM_DEVICE`,
+  `VISION_FRAME_DIR`, `SLIDE_VERIFY_DEVICE` and `MGX_USB_DEVICE_INDEX` mean
+  "not configured". `.env.example` no longer has comments after empty values
+  (13 keys loaded the comment as the value, `API_KEY` among them), and startup
+  refuses a secret whose value is a comment. **Check an existing `.env` for
+  those keys.** Vision rates and timeouts must be positive.
+- **Security.** Credentials in camera URLs are masked in logs, status, thread
+  names, errors and `GET /api/rig`.
+- **New settings:** `VISION_CAMERA_SOURCE`, `VISION_STARTUP_GRACE_SECONDS`,
+  `VISION_RTSP_TIMEOUT_MS`, `VISION_RING_MAX_MB`. New rig camera fields:
+  `vision_source`, `rtsp_username`, `rtsp_password`, `snapshot_auth`.
+- **Behaviour to know:** capture devices that fail to open are logged once
+  with a backoff instead of every second; the diagnostic frame ring is capped
+  at 64 MiB per input; an unreachable RTSP camera no longer stops startup.
+- **Not yet verified on hardware:** the 30-minute soak, cable-pull recovery
+  and load measurements are pending with the AV operator.
+
 ### Livestream health monitoring
 
 Follows a December 2026 Sunday on which the ATEM showed ON AIR with its stream

@@ -55,3 +55,16 @@ def test_all_defaults_from_env_example_are_flagged_together():
                   camera_1_password="smgadmin", api_key="", api_admin_key="")
     )
     assert len(problems) == 4
+
+
+def test_flags_a_dotenv_comment_loaded_as_a_secret():
+    # "API_KEY=      # operator role: ..." used to ship in .env.example: python-dotenv
+    # returns the comment as the value, a published string that would work as the key.
+    problems = placeholder_secret_problems(
+        _settings(api_key="# operator role: run the service, approve AI suggestions",
+                  secret_key="# random string; the setup script generates one")
+    )
+    assert len(problems) == 2
+    assert problems[0].startswith("API_KEY holds a .env comment") and problems[1].startswith("SECRET_KEY holds")
+    # A real secret that merely starts with "#" is not a comment.
+    assert placeholder_secret_problems(_settings(api_key="#Xk9-operator-key", camera_1_password="#1Church")) == []

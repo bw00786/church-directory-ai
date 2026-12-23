@@ -68,5 +68,6 @@ export const COMPONENT_LABELS: Record<string, string> = {
   ollama: 'Ollama',
   ai_director: 'AI Director',
   slide_verification: 'Slide verification',
+  vision: 'Camera vision',
   voice: 'Voice attention',
 }

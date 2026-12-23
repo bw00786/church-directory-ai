@@ -1,11 +1,20 @@
 """Vision subsystem configuration."""
 
-from pydantic import Field
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.config import Settings, blank_to_none
+
+CAMERA_RTSP_FIELDS = ("camera_1_rtsp_url", "camera_2_rtsp_url", "camera_3_rtsp_url", "camera_4_rtsp_url")
 
 
 class VisionSettings(BaseSettings):
-    model_config = SettingsConfigDict(env_prefix="", case_sensitive=False)
+    # Reads the same root .env as app.config.Settings (which lists these keys
+    # as owned here), so CAMERA_<n>_RTSP_URL means the same thing whether it is
+    # set in .env or in the process environment.
+    model_config = SettingsConfigDict(
+        env_prefix="", case_sensitive=False, env_file=Settings.Config.env_file, extra="ignore"
+    )
 
     # Legacy multi-camera vision manager. Off by default: it only ever starts
     # when a real camera source (CAMERA_<n>_RTSP_URL) is configured, see
@@ -18,6 +27,15 @@ class VisionSettings(BaseSettings):
     camera_2_rtsp_url: str | None = None
     camera_3_rtsp_url: str | None = None
     camera_4_rtsp_url: str | None = None
+
+    @field_validator(*CAMERA_RTSP_FIELDS, mode="before")
+    @classmethod
+    def _optional_url(cls, value, info):
+        return blank_to_none(value, info.field_name)
+
+    def rtsp_url(self, camera_id: int) -> str | None:
+        """``CAMERA_<id>_RTSP_URL``, or None when unset or the id has no setting."""
+        return getattr(self, f"camera_{int(camera_id)}_rtsp_url", None)
 
     video_fps: int = 30
     vision_fps: int = 3

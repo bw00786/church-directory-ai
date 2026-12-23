@@ -59,6 +59,11 @@ MASK = "***"
 
 _ENV_REF = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 
+VisionSource = Literal["auto", "rtsp", "snapshot", "disabled"]
+HTTP_DEFAULT_PORT = 80
+CAMERA_SECRET_FIELDS = ("password", "rtsp_password")
+CAMERA_URL_FIELDS = ("snapshot_url", "rtsp_url")
+
 CueAdvance = Literal["manual", "timer", "song_end", "ai"]
 CueTransition = Literal["cut", "auto"]
 ActionKind = Literal["atem_program", "ptz_preset", "slide", "note"]
@@ -96,7 +101,12 @@ class CameraSpec(_Strict):
     visca_udp: bool = False
     atem_input: int = Field(ge=1)
     snapshot_url: Optional[str] = None
+    snapshot_auth: Literal["digest", "basic", "none"] = "digest"
     rtsp_url: Optional[str] = None
+    rtsp_username: Optional[str] = None
+    rtsp_password: Optional[str] = None  # literal or "${ENV_VAR}"
+    # Where the vision layer gets this camera's frames. None = VISION_CAMERA_SOURCE.
+    vision_source: Optional[VisionSource] = None
 
     @model_validator(mode="after")
     def _default_name(self) -> "CameraSpec":
@@ -111,10 +121,40 @@ class CameraSpec(_Strict):
         return resolve_env_ref(self.password)
 
     def snapshot(self) -> Optional[str]:
-        """Still-frame URL for the vision layer (explicit, else the PTZOptics CGI default)."""
+        """Still-frame URL for the vision layer (explicit, else the PTZOptics
+        CGI default on the camera's HTTP port)."""
         if self.snapshot_url:
             return self.snapshot_url
-        return f"http://{self.host}/snapshot.jpg" if self.host else None
+        if not self.host:
+            return None
+        authority = self.host if self.port == HTTP_DEFAULT_PORT else f"{self.host}:{self.port}"
+        return f"http://{authority}/snapshot.jpg"
+
+    def stream_url(self) -> Optional[str]:
+        """RTSP URL for the vision layer: ``rtsp_url`` here, else the
+        ``CAMERA_<id>_RTSP_URL`` setting. No credentials are added."""
+        return self.rtsp_url or legacy_rtsp_url(self.id)
+
+    def stream_url_with_credentials(self) -> Optional[str]:
+        """:meth:`stream_url` with ``rtsp_username`` / ``rtsp_password`` applied.
+        For the capture backend only: never log or return this value."""
+        url = self.stream_url()
+        if not url:
+            return None
+        from app.vision.endpoints import with_credentials
+
+        return with_credentials(url, resolve_env_ref(self.rtsp_username), resolve_env_ref(self.rtsp_password))
+
+    def source_mode(self) -> str:
+        """Effective frame source: ``rtsp``, ``snapshot`` or ``disabled``.
+
+        ``vision_source`` here wins over ``VISION_CAMERA_SOURCE``; ``auto``
+        means RTSP when a stream URL is configured, otherwise snapshot.
+        """
+        mode = self.vision_source or settings.vision_camera_source
+        if mode != "auto":
+            return mode
+        return "rtsp" if self.stream_url() else "snapshot"
 
 
 class SwitcherSpec(_Strict):
@@ -515,15 +555,15 @@ class RigProfile(_Strict):
         data = self.model_dump(mode="json", exclude_none=True)
         if masked:
             for camera in data.get("cameras", []):
-                if camera.get("password"):
-                    camera["password"] = MASK
+                _mask_camera(camera)
         return data
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.to_data(), sort_keys=False, allow_unicode=True, default_flow_style=False)
 
     def masked(self) -> dict:
-        """JSON-safe view for the API: passwords replaced by ``***``."""
+        """JSON-safe view for the API: passwords replaced by ``***`` and any
+        credentials embedded in a camera URL removed."""
         return self.to_data(masked=True)
 
     def summary(self) -> dict:
@@ -539,6 +579,25 @@ class RigProfile(_Strict):
             "cue_overrides": [c.id for c in self.cues],
             "follower_cues": sorted(self.follower_cue_ids()),
         }
+
+
+def legacy_rtsp_url(camera_id: int) -> Optional[str]:
+    """``CAMERA_<id>_RTSP_URL`` (owned by the legacy vision settings), if set."""
+    from app.vision.config import VisionSettings
+
+    return VisionSettings().rtsp_url(camera_id)
+
+
+def _mask_camera(camera: dict) -> None:
+    for field in CAMERA_SECRET_FIELDS:
+        if camera.get(field):
+            camera[field] = MASK
+    for field in CAMERA_URL_FIELDS:
+        url = camera.get(field)
+        if url and "@" in url:
+            from app.vision.endpoints import mask_url
+
+            camera[field] = mask_url(url)
 
 
 def synonym_cue_ids(key: str) -> list[str]:

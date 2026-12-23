@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import settings
 from app.logging_config import setup_logging, get_logger
 from app.api import register_routes
-from app.vision.manager import VisionManager
+from app.vision.manager import vision_manager  # the one instance the API and tools also use
 from app.cameras.service import camera_service
 from app.config import settings as global_settings
 from app.api.versioning import ApiVersionMiddleware
@@ -22,7 +22,41 @@ from app.version import APP_VERSION
 setup_logging(log_format=settings.log_format, log_level=settings.log_level)
 logger = get_logger(__name__)
 
-vision_manager = VisionManager()
+
+def _vision_manager_wanted() -> bool:
+    return settings.vision_enabled or vision_manager.has_real_camera_source()
+
+
+async def _start_vision_manager() -> None:
+    """Start the legacy multi-camera vision manager. A camera that cannot be
+    reached is retried in the background and reported by /health/ready; it
+    must not stop the app (manual control always works)."""
+    if not _vision_manager_wanted():
+        return
+    try:
+        await vision_manager.start()
+    except Exception:
+        logger.exception("Failed to start vision manager")
+
+
+async def _stop_vision_manager() -> None:
+    if not _vision_manager_wanted():
+        return
+    try:
+        await vision_manager.stop()
+    except Exception:
+        logger.exception("Failed to stop vision manager")
+
+
+async def _stop_stream_owners() -> None:
+    """Every reader has released its camera stream by shutdown; stop any owner
+    still registered so no capture thread outlives the app."""
+    try:
+        from app.vision.stream_capture import stream_registry
+
+        await asyncio.to_thread(stream_registry.shutdown)
+    except Exception:
+        logger.exception("Failed to stop camera stream owners")
 
 
 @asynccontextmanager
@@ -74,8 +108,7 @@ async def lifespan(app: FastAPI):
         except Exception as exc:  # noqa: BLE001
             logger.warning("database unavailable or migration failed; continuing without persistence", error=str(exc))
 
-    if settings.vision_enabled or vision_manager.has_real_camera_source():
-        await vision_manager.start()
+    await _start_vision_manager()
 
     # Start the mixer meter feed (listen-only) for song-end detection.
     try:
@@ -238,8 +271,7 @@ async def lifespan(app: FastAPI):
             await voice.stop()
         except Exception:
             logger.exception("Voice shutdown failed; production shutdown continues")
-    if settings.vision_enabled or vision_manager.has_real_camera_source():
-        await vision_manager.stop()
+    await _stop_vision_manager()
     if settings.vision_enabled:
         try:
             from app.vision.startup import stop_vision_layer
@@ -314,6 +346,7 @@ async def lifespan(app: FastAPI):
         await review_recorder.stop()
     except Exception:
         logger.exception("Failed to stop review event recorder")
+    await _stop_stream_owners()
     try:
         from app.vision.executors import shutdown_all
 

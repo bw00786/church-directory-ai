@@ -182,14 +182,26 @@ cv2 capture devices (ATEM program, slides HDMI tap) are read by a per-device
 grab thread that continuously drains the driver buffer and decodes only the
 newest frame when a poll asks for it, so a 1 Hz poll sees a frame that is
 milliseconds old rather than seconds. The thread reopens the device after
-repeated failed grabs and stops with the capture service. PTZOptics
-`snapshot.jpg` inputs reuse one persistent HTTP connection.
+repeated failed grabs and stops with the capture service. A device that will
+not open is retried with a backoff and logged once, and a stalled device no
+longer blocks whoever reads it.
+
+## Camera frames for vision
+
+Each camera's frames come from its RTSP stream, from `snapshot.jpg` (HTTP
+Digest) or from nowhere, according to its source mode
+(`cameras[].vision_source`, else `VISION_CAMERA_SOURCE`). One supervised owner
+reads each stream and every consumer shares it. A frame's age is counted from
+when the camera produced it, and a frame older than `VISION_STALL_SECONDS` is
+never used as evidence. Configuration, readiness states, rollback and the
+on-site acceptance checklist are in [vision-capture.md](vision-capture.md).
 
 The legacy multi-camera `VisionManager` only starts when a real
 `CAMERA_<n>_RTSP_URL` is configured; `VISION_ENABLED` alone no longer starts
 it, and synthetic test-pattern cameras exist only with the dev-only
 `VISION_TEST_PATTERN=true`, so no camera recommendation is ever derived from a
-painted frame.
+painted frame. It reads the same stream owner as the named camera input, so a
+camera is never opened twice.
 
 ## Troubleshooting
 

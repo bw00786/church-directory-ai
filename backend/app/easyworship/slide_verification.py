@@ -53,7 +53,7 @@ from app.easyworship.slide_expected import ExpectedTextProvider, expected_text_p
 from app.events.bus import event_bus
 from app.logging_config import get_logger
 from app.vision.executors import run_in
-from app.vision.frame_capture import device_provider, dir_provider, frame_capture
+from app.vision.frame_capture import device_provider, dir_provider, frame_capture, fresh_or_none
 from app.vision.slide_ocr import slide_ocr
 
 logger = get_logger(__name__)
@@ -173,7 +173,7 @@ class SlideVerifier:
         frame from the capture device or the OCR reader could not run. A
         string (possibly empty) means OCR ran on a real frame. Blocking
         (1-5 s on CPU) -- callers run it via :meth:`_sample`."""
-        frame, _ = frame_capture.get_frame(SLIDE_TAG)
+        frame = fresh_or_none(*frame_capture.get_frame(SLIDE_TAG))  # a stale frame is "unknown"
         if frame is None:
             return None
         read = slide_ocr.read(frame)

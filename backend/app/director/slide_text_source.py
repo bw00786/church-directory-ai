@@ -42,7 +42,7 @@ from app.easyworship.slide_verification import (
     register_slide_capture_input,
 )
 from app.logging_config import get_logger
-from app.vision.frame_capture import frame_capture
+from app.vision.frame_capture import frame_capture, fresh_or_none
 from app.vision.slide_ocr import slide_ocr
 
 logger = get_logger(__name__)
@@ -238,7 +238,7 @@ def _read_slides_feed() -> List[str]:
         at, segments = _ocr_cache
         if time.monotonic() - at < _OCR_SHARE_SECONDS:
             return list(segments)
-        frame, _ = frame_capture.get_frame(SLIDE_TAG)
+        frame = fresh_or_none(*frame_capture.get_frame(SLIDE_TAG))  # never read a stale screen
         segments = slide_ocr.read_segments(frame)
         _ocr_cache = (time.monotonic(), segments)
         return list(segments)

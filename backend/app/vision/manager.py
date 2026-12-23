@@ -24,6 +24,9 @@ from .recommendation import RecommendationEngine
 from .models import CameraQuality, PersonTrack, VisionEventType
 
 
+LEGACY_CAMERA_IDS = (1, 2, 3, 4)  # cameras with a CAMERA_<n>_RTSP_URL setting
+
+
 class VisionManager:
     def __init__(self):
         self.settings = VisionSettings()
@@ -68,14 +71,10 @@ class VisionManager:
 
     def _build_sources(self) -> list[VideoSource]:
         sources: list[VideoSource] = []
-        if self.settings.camera_1_rtsp_url:
-            sources.append(RTSPSource(1, self.settings.camera_1_rtsp_url))
-        if self.settings.camera_2_rtsp_url:
-            sources.append(RTSPSource(2, self.settings.camera_2_rtsp_url))
-        if self.settings.camera_3_rtsp_url:
-            sources.append(RTSPSource(3, self.settings.camera_3_rtsp_url))
-        if self.settings.camera_4_rtsp_url:
-            sources.append(RTSPSource(4, self.settings.camera_4_rtsp_url))
+        for camera_id in LEGACY_CAMERA_IDS:
+            url = self._stream_url(camera_id)
+            if url:
+                sources.append(RTSPSource(camera_id, url, sample_hz=self.settings.vision_fps))
 
         # Synthetic test patterns only on explicit opt-in (VISION_TEST_PATTERN=true,
         # dev/tests). Without a real camera the manager has nothing to look at
@@ -87,16 +86,33 @@ class VisionManager:
 
         return sources
 
+    def _stream_url(self, camera_id: int) -> str | None:
+        """The URL this manager reads for ``camera_id``, or None.
+
+        The manager runs only for cameras with ``CAMERA_<n>_RTSP_URL``. When
+        the rig profile also lists the camera, the rig's URL and stream
+        credentials are used, so this manager and the camera's named vision
+        input ask the stream registry for the same stream and share one
+        capture; a camera whose ``vision_source`` is ``disabled`` is skipped.
+        """
+        configured = self.settings.rtsp_url(camera_id)
+        if not configured:
+            return None
+        try:
+            from app.rig import rig
+
+            camera = rig().camera(camera_id)
+        except Exception:  # noqa: BLE001 - an invalid rig.yaml is reported at startup
+            return configured
+        if camera is None:
+            return configured
+        if camera.source_mode() == "disabled":
+            return None
+        return camera.stream_url_with_credentials() or configured
+
     def has_real_camera_source(self) -> bool:
         """True if any real (RTSP) camera URL is configured, vs. test-pattern only."""
-        return any(
-            [
-                self.settings.camera_1_rtsp_url,
-                self.settings.camera_2_rtsp_url,
-                self.settings.camera_3_rtsp_url,
-                self.settings.camera_4_rtsp_url,
-            ]
-        )
+        return any(self.settings.rtsp_url(camera_id) for camera_id in LEGACY_CAMERA_IDS)
 
     def uses_test_pattern(self) -> bool:
         return any(isinstance(source, TestPatternSource) for source in self.sources)
