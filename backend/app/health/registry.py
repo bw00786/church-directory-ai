@@ -63,28 +63,33 @@ def _livestream() -> dict:
 def _livestream_component(report: dict) -> dict:
     """Map the stream health monitor report to a readiness row."""
     telemetry = report.get("telemetry")
-    level = report.get("level", "ok")
-    diagnosis = (report.get("diagnosis") or {}).get("summary", "")
     if report.get("unsupported"):
         return _component("degraded", "ATEM bridge lacks stream telemetry; rebuild atem-bridge")
     if telemetry is None:
         return _component("degraded" if report.get("running") else "off", "no stream telemetry yet")
-    status_for_mock = "mock" if report.get("mock") else "ok"
-    if level == "critical":
-        return _component("down", diagnosis, level=level, diagnosis_code=report["diagnosis"]["code"])
-    if level == "warning":
-        return _component("degraded", diagnosis, level=level, diagnosis_code=report["diagnosis"]["code"])
+    level = report.get("level", "ok")
+    if level in _STREAM_LEVEL_STATUS:
+        diagnosis = (report.get("diagnosis") or {}).get("summary", "")
+        return _component(
+            _STREAM_LEVEL_STATUS[level], diagnosis, level=level, diagnosis_code=report["diagnosis"]["code"]
+        )
     if not telemetry.get("key_configured"):
         return _component("degraded", "no stream key configured on the ATEM")
-    if telemetry.get("on_air"):
-        mbps = telemetry.get("encoding_bitrate_bps", 0) / 1_000_000
-        return _component(
-            status_for_mock,
-            f"on air {telemetry.get('timecode') or ''}; cache {telemetry.get('cache_used', 0) * 100:.0f}%; "
-            f"{mbps:.1f} Mbps",
-        )
-    service = telemetry.get("service_name") or telemetry.get("url_host") or "stream"
-    return _component(status_for_mock, f"off air; {service} configured")
+    return _component("mock" if report.get("mock") else "ok", _stream_detail(telemetry))
+
+
+_STREAM_LEVEL_STATUS = {"critical": "down", "warning": "degraded"}
+
+
+def _stream_detail(telemetry: dict) -> str:
+    if not telemetry.get("on_air"):
+        service = telemetry.get("service_name") or telemetry.get("url_host") or "stream"
+        return f"off air; {service} configured"
+    mbps = telemetry.get("encoding_bitrate_bps", 0) / 1_000_000
+    return (
+        f"on air {telemetry.get('timecode') or ''}; cache {telemetry.get('cache_used', 0) * 100:.0f}%; "
+        f"{mbps:.1f} Mbps"
+    )
 
 
 def _cameras() -> dict:
@@ -204,13 +209,17 @@ def _vision() -> dict:
 _PUBLIC_INPUT_FIELDS = ("state", "healthy", "source", "resolution", "fps", "age", "failure", "reconnects")
 
 
+def _public_input(info: dict) -> dict:
+    return {key: info[key] for key in _PUBLIC_INPUT_FIELDS if key in info}
+
+
 def _vision_component(inputs: Dict[str, dict]) -> dict:
     """Readiness of the vision inputs: ``ok`` only when every enabled input is
     delivering fresh frames, ``down`` when none is. A started capture task or
     an open connection does not count; a decoded frame inside the age limit does."""
     states = {tag: info.get("state") for tag, info in inputs.items()}
     active = {tag: state for tag, state in states.items() if state != STATE_DISABLED}
-    public = {tag: {key: info[key] for key in _PUBLIC_INPUT_FIELDS if key in info} for tag, info in inputs.items()}
+    public = {tag: _public_input(info) for tag, info in inputs.items()}
     if not active:
         return _component("degraded", "vision enabled but no input is configured", inputs=public)
     waiting = sorted(f"{tag} {state}" for tag, state in active.items() if state != STATE_READY)

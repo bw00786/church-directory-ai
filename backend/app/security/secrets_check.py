@@ -11,7 +11,8 @@ from typing import Any
 
 from app.security.auth import is_loopback_host
 
-PLACEHOLDER_POSTGRES_PASSWORD = "changeme"
+# The shipped placeholder, named here so startup can refuse it; not a credential.
+PLACEHOLDER_POSTGRES_PASSWORD = "changeme"  # nosec B105
 PLACEHOLDER_SECRET_KEY_MARKERS = ("change", "your-secret")
 # Factory credentials PTZOptics ships on its cameras.
 PTZOPTICS_DEFAULT_PASSWORDS = frozenset({"smgadmin", "admin"})

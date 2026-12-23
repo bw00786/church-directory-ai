@@ -34,6 +34,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from app.config import settings
+from app.director.json_backed import LoadOnceJson
 from app.director.text_follower import LiveSlides
 from app.domain.service_state import FOLLOWABLE_STATES, ServiceState
 from app.easyworship.slide_verification import (
@@ -76,8 +77,10 @@ def split_slides(text: str) -> List[str]:
     return [" ".join(b.split()) for b in blocks if b.strip()]
 
 
-class SlideTextLibrary:
+class SlideTextLibrary(LoadOnceJson):
     """Operator-supplied slide texts keyed by EasyWorship item label."""
+
+    _load_failure = "Could not read slide texts file"
 
     def __init__(self, path: Optional[str] = None) -> None:
         self._path = Path(path or settings.song_follower_texts_file)
@@ -86,19 +89,9 @@ class SlideTextLibrary:
         self._loaded = False
         self._lock = threading.Lock()
 
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
-            return
-        self._loaded = True
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            for entry in raw.get("items", []):
-                label, slides = str(entry["label"]), [str(s) for s in entry["slides"]]
-                self._items[_key(label)] = {"label": label, "slides": slides}
-        except (OSError, ValueError, KeyError, TypeError):
-            logger.warning("Could not read slide texts file", path=str(self._path), exc_info=True)
+    def _load_entry(self, entry: dict) -> None:
+        label, slides = str(entry["label"]), [str(s) for s in entry["slides"]]
+        self._items[_key(label)] = {"label": label, "slides": slides}
 
     def _save(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,8 +145,10 @@ class SlideTextLibrary:
             return [{"label": e["label"], "slides": list(e["slides"])} for e in self._items.values()]
 
 
-class LearnedSlideTexts:
+class LearnedSlideTexts(LoadOnceJson):
     """Slide texts read off camera 2, keyed by EasyWorship item label + slide number."""
+
+    _load_failure = "Could not read learned slide texts"
 
     def __init__(self, path: Optional[str] = None) -> None:
         self._path = Path(path or settings.song_follower_ocr_learn_file)
@@ -161,19 +156,9 @@ class LearnedSlideTexts:
         self._loaded = False
         self._lock = threading.Lock()
 
-    def _ensure_loaded(self) -> None:
-        if self._loaded:
-            return
-        self._loaded = True
-        if not self._path.exists():
-            return
-        try:
-            raw = json.loads(self._path.read_text(encoding="utf-8"))
-            for entry in raw.get("items", []):
-                slides = {int(n): str(t) for n, t in dict(entry["slides"]).items()}
-                self._items[_key(str(entry["label"]))] = {"label": str(entry["label"]), "slides": slides}
-        except (OSError, ValueError, KeyError, TypeError):
-            logger.warning("Could not read learned slide texts", path=str(self._path), exc_info=True)
+    def _load_entry(self, entry: dict) -> None:
+        slides = {int(n): str(t) for n, t in dict(entry["slides"]).items()}
+        self._items[_key(str(entry["label"]))] = {"label": str(entry["label"]), "slides": slides}
 
     def _save(self) -> None:
         try:
@@ -288,28 +273,34 @@ class OcrSlideReader:
         self._stale_text = self._text
 
     async def refresh(self) -> None:
-        now = self._now()
-        if (
-            self._stale_since is None
-            and self._last_read_at is not None
-            and now - self._last_read_at < _OCR_MIN_INTERVAL_SECONDS
-        ):
+        if self._read_recently(self._now()):
             return
         text = _clean_ocr(await asyncio.to_thread(self._read))
         self._last_read_at = self._now()
         self.reads += 1
         if self._stale_since is not None:
-            changed = bool(text) and fuzzy_ratio(text, self._stale_text) < _SAME_SLIDE_RATIO
-            if changed or self._now() - self._stale_since >= settings.song_follower_ocr_wait_seconds:
-                self._stale_since = None
-                self._text = text
-                self._generation += 1
+            self._settle_after_invalidate(text)
             return
         # OCR jitters between reads of the same slide; only a real change reloads.
         if not text or not self._text or fuzzy_ratio(text, self._text) < _SAME_SLIDE_RATIO:
             if text != self._text:
                 self._generation += 1
             self._text = text
+
+    def _read_recently(self, now: float) -> bool:
+        """True while the last read is recent enough to reuse (never while stale)."""
+        if self._stale_since is not None or self._last_read_at is None:
+            return False
+        return now - self._last_read_at < _OCR_MIN_INTERVAL_SECONDS
+
+    def _settle_after_invalidate(self, text: str) -> None:
+        """After a slide change was sent: take the new text once it differs
+        from the old slide, or once the wait has run out."""
+        changed = bool(text) and fuzzy_ratio(text, self._stale_text) < _SAME_SLIDE_RATIO
+        if changed or self._now() - self._stale_since >= settings.song_follower_ocr_wait_seconds:
+            self._stale_since = None
+            self._text = text
+            self._generation += 1
 
     def current(self) -> Optional[LiveSlides]:
         if self._stale_since is not None or not self._text:
@@ -397,12 +388,17 @@ class LiveSlideTextSource:
             )
         if not settings.song_follower_ocr_enabled:
             return None
+        return self._ocr_slides(label)
+
+    def _ocr_slides(self, label: Optional[str]) -> Optional[LiveSlides]:
+        """The slide on screen, plus the next one when it was learned earlier."""
         live = self.ocr.current()
-        if live is not None and settings.song_follower_ocr_learn:
-            number = self._slide_number()
-            upcoming = self.learned.get(label, number + 1) if number else None
-            if upcoming:
-                live.slides.append(upcoming)
+        if live is None or not settings.song_follower_ocr_learn:
+            return live
+        number = self._slide_number()
+        upcoming = self.learned.get(label, number + 1) if number else None
+        if upcoming:
+            live.slides.append(upcoming)
         return live
 
     async def refresh(self) -> None:

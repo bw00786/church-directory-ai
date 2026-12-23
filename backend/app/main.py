@@ -1,7 +1,10 @@
 """FastAPI application initialization."""
 
 import asyncio
+import importlib
+import inspect
 from contextlib import asynccontextmanager
+from typing import Any, Callable, Sequence, Tuple, Union
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -31,55 +34,183 @@ async def _start_vision_manager() -> None:
     """Start the legacy multi-camera vision manager. A camera that cannot be
     reached is retried in the background and reported by /health/ready; it
     must not stop the app (manual control always works)."""
-    if not _vision_manager_wanted():
-        return
-    try:
+    if _vision_manager_wanted():
         await vision_manager.start()
-    except Exception:
-        logger.exception("Failed to start vision manager")
 
 
 async def _stop_vision_manager() -> None:
-    if not _vision_manager_wanted():
-        return
-    try:
+    if _vision_manager_wanted():
         await vision_manager.stop()
-    except Exception:
-        logger.exception("Failed to stop vision manager")
 
 
 async def _stop_stream_owners() -> None:
     """Every reader has released its camera stream by shutdown; stop any owner
     still registered so no capture thread outlives the app."""
+    from app.vision.stream_capture import stream_registry
+
+    await asyncio.to_thread(stream_registry.shutdown)
+
+
+async def _start_atem() -> None:
+    from app.dependencies import get_atem_service_instance
+
+    await get_atem_service_instance().start()
+
+
+async def _stop_atem() -> None:
+    from app.dependencies import get_atem_service_instance
+
+    await get_atem_service_instance().stop()
+
+
+# A lifecycle step: what to call and what to log when it fails. The call is
+# either a function or "module:attribute.path", imported only when the step
+# runs, so a subsystem that cannot be imported is one logged failure and not a
+# failed startup. Steps run in the order listed.
+Step = Tuple[Union[str, Callable[[], Any]], str]
+
+
+async def _attempt(step: Step) -> None:
+    """Run one step. A failure is logged and never raised: production carries
+    on without that subsystem and /health/ready reports it."""
+    target, failure = step
     try:
-        from app.vision.stream_capture import stream_registry
-
-        await asyncio.to_thread(stream_registry.shutdown)
+        result = (_resolve(target) if isinstance(target, str) else target)()
+        if inspect.isawaitable(result):
+            await result
     except Exception:
-        logger.exception("Failed to stop camera stream owners")
+        logger.exception(failure)
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Application lifespan - startup and shutdown."""
-    # Startup
-    logger.info("Church Production Director starting...", version=APP_VERSION)
+def _resolve(target: str) -> Callable[[], Any]:
+    module_name, _, path = target.partition(":")
+    found: Any = importlib.import_module(module_name)
+    for name in path.split("."):
+        found = getattr(found, name)
+    return found
 
-    # Security gate: placeholder secrets or missing API keys are tolerated only
-    # when every hardware integration is mocked (a developer laptop).
+
+async def _attempt_all(steps: Sequence[Step]) -> None:
+    for step in steps:
+        await _attempt(step)
+
+
+_START_CORE: Tuple[Step, ...] = (
+    (_start_vision_manager, "Failed to start vision manager"),
+    # The mixer meter feed (listen-only) for song-end detection.
+    ("app.mixer.service:mixer_service.start", "Failed to start mixer service"),
+    # The AI Director's audio observer (per-channel VAD on the Yamaha DM3/MGX16
+    # meter feed) and its decision-loop runtime.
+    ("app.audio.audio_observer:audio_observer.start", "Failed to start audio observer"),
+    # Keep the AI's ServiceContext current from hard signals (ATEM, EasyWorship,
+    # VAD, cue engine) before the decision loop starts reading it.
+    ("app.director.context_sync:context_sync.start", "Failed to start context sync"),
+    ("app.director.ai_director_runtime:ai_director_runtime.start", "Failed to start AI Director runtime"),
+)
+
+# Vision observation & PTZ verification (WO-VISION-1). Gated by VISION_ENABLED;
+# when off, nothing here runs (regression gate).
+_START_VISION_LAYER: Step = ("app.vision.startup:start_vision_layer", "Failed to start vision layer")
+
+_START_SERVICES: Tuple[Step, ...] = (
+    # Local microphone/line-in capture for real-audio voice diarization
+    # (disabled by default; requires ENABLE_AUDIO_CAPTURE=true and hardware).
+    ("app.identity.audio_capture:audio_capture_service.start", "Failed to start audio capture service"),
+    # Record director cue activity into production memory.
+    ("app.memory.event_recorder:memory_event_recorder.start", "Failed to start memory event recorder"),
+    # The scheduled auto-start loop for the service director.
+    ("app.director.scheduler:service_scheduler.start", "Failed to start service scheduler"),
+    # EasyWorship slide control (mock, native remote protocol, HTTP agent, or
+    # local keystrokes -- see EASYWORSHIP_DRIVER).
+    ("app.easyworship.service:easyworship_service.start", "Failed to start EasyWorship service"),
+    # Find Ollama on the EasyWorship PC (DHCP) unless OLLAMA_BASE_URL is set.
+    ("app.agents.ollama_discovery:ollama_locator.start", "Failed to start Ollama discovery"),
+    # Learn from the operator's own slide advances (EasyWorship + camera 2).
+    (
+        "app.director.operator_learning:operator_advance_recorder.start",
+        "Failed to start operator slide-advance learning",
+    ),
+    # The post-service review event log (program changes, mode changes,
+    # pauses, degraded/restored, rehearsal windows).
+    ("app.director.review:review_recorder.start", "Failed to start review event recorder"),
+    # Learn from the operator's camera work (ATEM cuts + preset recalls).
+    ("app.director.operator_shots:operator_shot_recorder.start", "Failed to start operator shot learning"),
+    # Auto-detect ATEM: connect the shared service at startup so the real
+    # bridge is used automatically when reachable, mock otherwise.
+    (_start_atem, "Failed to start ATEM auto-connect task"),
+    # Livestream health: alerts when the ATEM stream cache fills or its timer stalls.
+    ("app.diagnostics.monitor:stream_health_monitor.start", "Failed to start livestream health monitor"),
+    # ATEM/EasyWorship came up after the context sync: seed program/item now.
+    ("app.director.context_sync:context_sync.initial_sync", "Context initial sync failed"),
+)
+
+_STOP_STREAMING: Tuple[Step, ...] = (
+    ("app.diagnostics.monitor:stream_health_monitor.stop", "Failed to stop livestream health monitor"),
+    (_stop_atem, "Failed to stop ATEM connection monitor"),
+)
+
+_STOP_VISION_MANAGER: Step = (_stop_vision_manager, "Failed to stop vision manager")
+_STOP_VISION_LAYER: Step = ("app.vision.startup:stop_vision_layer", "Failed to stop vision layer")
+_STOP_SLIDE_VERIFICATION: Step = (
+    "app.easyworship.slide_verification:stop_slide_verification",
+    "Failed to stop slide verification",
+)
+
+_STOP_SERVICES: Tuple[Step, ...] = (
+    ("app.mixer.service:mixer_service.stop", "Failed to stop mixer service"),
+    ("app.audio.audio_observer:audio_observer.stop", "Failed to stop audio observer"),
+    ("app.director.ai_director_runtime:ai_director_runtime.stop", "Failed to stop AI Director runtime"),
+    ("app.director.context_sync:context_sync.stop", "Failed to stop context sync"),
+    ("app.identity.audio_capture:audio_capture_service.stop", "Failed to stop audio capture service"),
+    ("app.memory.event_recorder:memory_event_recorder.stop", "Failed to stop memory event recorder"),
+    ("app.director.scheduler:service_scheduler.stop", "Failed to stop service scheduler"),
+    ("app.easyworship.service:easyworship_service.stop", "Failed to stop EasyWorship service"),
+    ("app.agents.ollama_discovery:ollama_locator.stop", "Failed to stop Ollama discovery"),
+    (
+        "app.director.operator_learning:operator_advance_recorder.stop",
+        "Failed to stop operator slide-advance learning",
+    ),
+    ("app.director.operator_shots:operator_shot_recorder.stop", "Failed to stop operator shot learning"),
+    ("app.director.review:review_recorder.stop", "Failed to stop review event recorder"),
+    (_stop_stream_owners, "Failed to stop camera stream owners"),
+    ("app.vision.executors:shutdown_all", "Failed to stop perception thread pools"),
+)
+
+
+def _security_gate() -> None:
+    """Placeholder secrets or missing API keys are tolerated only when every
+    hardware integration is mocked (a developer laptop)."""
     problems = startup_auth_check() + placeholder_secret_problems(settings)
     for problem in problems:
         logger.error("startup security check failed", problem=problem)
     all_mocked = settings.enable_mock_atem and settings.enable_mock_mixer and settings.enable_mock_easyworship
     if problems and settings.security_strict_startup and not all_mocked:
         raise RuntimeError("Refusing non-mock startup: " + "; ".join(problems))
-    voice = None
+
+
+async def _start_voice() -> Any:
+    """The voice attention service, or None when it is unavailable."""
     try:
         from app.voice.service import get_voice_service
+
         voice = get_voice_service()
         await voice.start()
+        return voice
     except Exception:
         logger.exception("Voice attention unavailable; production continues")
+        return None
+
+
+async def _stop_voice(voice: Any) -> None:
+    if voice is None:
+        return
+    try:
+        await voice.stop()
+    except Exception:
+        logger.exception("Voice shutdown failed; production shutdown continues")
+
+
+def _log_configuration() -> None:
     logger.info(
         "configuration",
         atem_ip=settings.atem_ip,
@@ -95,154 +226,27 @@ async def lifespan(app: FastAPI):
         vision_enabled=settings.vision_enabled,
     )
 
-    # Database schema: additive migrations, best effort. The app keeps running
-    # without Postgres (memory/history degrade); /health/ready reports it.
-    if settings.database_migrate_on_startup:
-        try:
-            from app.database.cli import migrate as migrate_schema
 
-            version = await asyncio.wait_for(
-                asyncio.to_thread(migrate_schema), timeout=settings.database_startup_timeout_seconds
-            )
-            logger.info("database schema ready", version=version)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("database unavailable or migration failed; continuing without persistence", error=str(exc))
-
-    await _start_vision_manager()
-
-    # Start the mixer meter feed (listen-only) for song-end detection.
+async def _migrate_database() -> None:
+    """Additive schema migrations, best effort. The app keeps running without
+    Postgres (memory/history degrade); /health/ready reports it."""
+    if not settings.database_migrate_on_startup:
+        return
     try:
-        from app.mixer.service import mixer_service
-        await mixer_service.start()
-    except Exception:
-        logger.exception("Failed to start mixer service")
+        from app.database.cli import migrate as migrate_schema
 
-    # Start the AI Director's audio observer (per-channel VAD on the Yamaha
-    # DM3/MGX16 meter feed) and its decision-loop runtime.
-    try:
-        from app.audio.audio_observer import audio_observer
-        await audio_observer.start()
-    except Exception:
-        logger.exception("Failed to start audio observer")
+        version = await asyncio.wait_for(
+            asyncio.to_thread(migrate_schema), timeout=settings.database_startup_timeout_seconds
+        )
+        logger.info("database schema ready", version=version)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("database unavailable or migration failed; continuing without persistence", error=str(exc))
 
-    # Keep the AI's ServiceContext current from hard signals (ATEM, EasyWorship,
-    # VAD, cue engine) before the decision loop starts reading it.
-    try:
-        from app.director.context_sync import context_sync
-        await context_sync.start()
-    except Exception:
-        logger.exception("Failed to start context sync")
 
-    try:
-        from app.director.ai_director_runtime import ai_director_runtime
-        await ai_director_runtime.start()
-    except Exception:
-        logger.exception("Failed to start AI Director runtime")
-
-    # Vision observation & PTZ verification (WO-VISION-1). Gated by
-    # VISION_ENABLED; when off, nothing here runs (regression gate).
-    if settings.vision_enabled:
-        try:
-            from app.vision.startup import start_vision_layer
-
-            await start_vision_layer()
-        except Exception:
-            logger.exception("Failed to start vision layer")
-
-    # Slide-change verification (WO-EWVERIFY-1/-2/-3). Gated independently by
-    # SLIDE_VERIFY_ENABLED (not VISION_ENABLED). Config is validated here and
-    # an enabled-but-unusable capture (empty/unopenable device) is a hard
-    # startup failure -- intentionally NOT wrapped in try/except: a
-    # verification feature that is "on" but never runs is a green light wired
-    # to nothing.
-    from app.easyworship.slide_verification import start_slide_verification
-
-    await start_slide_verification()
-
-    # Start local microphone/line-in capture for real-audio voice diarization
-    # (disabled by default; requires ENABLE_AUDIO_CAPTURE=true and hardware).
-    try:
-        from app.identity.audio_capture import audio_capture_service
-        await audio_capture_service.start()
-    except Exception:
-        logger.exception("Failed to start audio capture service")
-
-    # Start recording director cue activity into production memory.
-    try:
-        from app.memory.event_recorder import memory_event_recorder
-        await memory_event_recorder.start()
-    except Exception:
-        logger.exception("Failed to start memory event recorder")
-
-    # Start the scheduled auto-start loop for the service director.
-    try:
-        from app.director.scheduler import service_scheduler
-        await service_scheduler.start()
-    except Exception:
-        logger.exception("Failed to start service scheduler")
-
-    # Connect EasyWorship slide control (mock, native remote protocol, HTTP
-    # agent, or local keystrokes -- see EASYWORSHIP_DRIVER).
-    try:
-        from app.easyworship.service import easyworship_service
-        await easyworship_service.start()
-    except Exception:
-        logger.exception("Failed to start EasyWorship service")
-
-    # Find Ollama on the EasyWorship PC (DHCP) unless OLLAMA_BASE_URL is set.
-    try:
-        from app.agents.ollama_discovery import ollama_locator
-        await ollama_locator.start()
-    except Exception:
-        logger.exception("Failed to start Ollama discovery")
-
-    # Learn from the operator's own slide advances (EasyWorship + camera 2).
-    try:
-        from app.director.operator_learning import operator_advance_recorder
-        await operator_advance_recorder.start()
-    except Exception:
-        logger.exception("Failed to start operator slide-advance learning")
-
-    # Keep the post-service review event log (program changes, mode changes,
-    # pauses, degraded/restored, rehearsal windows).
-    try:
-        from app.director.review import review_recorder
-        await review_recorder.start()
-    except Exception:
-        logger.exception("Failed to start review event recorder")
-
-    # Learn from the operator's camera work (ATEM cuts + preset recalls).
-    try:
-        from app.director.operator_shots import operator_shot_recorder
-        await operator_shot_recorder.start()
-    except Exception:
-        logger.exception("Failed to start operator shot learning")
-
-    # Auto-detect ATEM: connect the shared service at startup so the real
-    # bridge is used automatically when reachable, mock otherwise.
-    try:
-        from app.dependencies import get_atem_service_instance
-        atem_service = get_atem_service_instance()
-        await atem_service.start()
-    except Exception:
-        logger.exception("Failed to start ATEM auto-connect task")
-
-    # Livestream health: alerts when the ATEM stream cache fills or its timer stalls.
-    try:
-        from app.diagnostics.monitor import stream_health_monitor
-        await stream_health_monitor.start()
-    except Exception:
-        logger.exception("Failed to start livestream health monitor")
-
-    # ATEM/EasyWorship came up after the context sync: seed program/item now.
-    try:
-        from app.director.context_sync import context_sync
-        await context_sync.initial_sync()
-    except Exception:
-        logger.exception("Context initial sync failed")
-
-    # Register every camera in the rig profile (rig.yaml; defaults = camera_1_*
-    # settings). An invalid rig.yaml is a startup error: fail loud, not silent.
+def _register_cameras() -> None:
+    """Register every camera in the rig profile (rig.yaml; defaults =
+    camera_1_* settings). An invalid rig.yaml is a startup error: fail loud,
+    not silent."""
     from app.rig import rig as _rig
 
     _rig()  # raises RigProfileError naming the offending field
@@ -254,105 +258,42 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("Failed to register cameras from the rig profile")
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Application lifespan - startup and shutdown."""
+    logger.info("Church Production Director starting...", version=APP_VERSION)
+    _security_gate()
+    voice = await _start_voice()
+    _log_configuration()
+    await _migrate_database()
+    await _attempt_all(_START_CORE)
+    if settings.vision_enabled:
+        await _attempt(_START_VISION_LAYER)
+
+    # Slide-change verification (WO-EWVERIFY-1/-2/-3). Gated independently by
+    # SLIDE_VERIFY_ENABLED (not VISION_ENABLED). Config is validated here and
+    # an enabled-but-unusable capture (empty/unopenable device) is a hard
+    # startup failure -- intentionally NOT run through _attempt: a
+    # verification feature that is "on" but never runs is a green light wired
+    # to nothing.
+    from app.easyworship.slide_verification import start_slide_verification
+
+    await start_slide_verification()
+
+    await _attempt_all(_START_SERVICES)
+    _register_cameras()
+
     yield
 
-    try:
-        from app.diagnostics.monitor import stream_health_monitor
-        await stream_health_monitor.stop()
-    except Exception:
-        logger.exception("Failed to stop livestream health monitor")
-    try:
-        await get_atem_service_instance().stop()
-    except Exception:
-        logger.exception("Failed to stop ATEM connection monitor")
-
-    if voice is not None:
-        try:
-            await voice.stop()
-        except Exception:
-            logger.exception("Voice shutdown failed; production shutdown continues")
-    await _stop_vision_manager()
+    await _attempt_all(_STOP_STREAMING)
+    await _stop_voice(voice)
+    await _attempt(_STOP_VISION_MANAGER)
     if settings.vision_enabled:
-        try:
-            from app.vision.startup import stop_vision_layer
-
-            await stop_vision_layer()
-        except Exception:
-            logger.exception("Failed to stop vision layer")
+        await _attempt(_STOP_VISION_LAYER)
     if settings.slide_verify_enabled:
-        try:
-            from app.easyworship.slide_verification import stop_slide_verification
-
-            await stop_slide_verification()
-        except Exception:
-            logger.exception("Failed to stop slide verification")
-    try:
-        from app.mixer.service import mixer_service
-        await mixer_service.stop()
-    except Exception:
-        logger.exception("Failed to stop mixer service")
-    try:
-        from app.audio.audio_observer import audio_observer
-        await audio_observer.stop()
-    except Exception:
-        logger.exception("Failed to stop audio observer")
-    try:
-        from app.director.ai_director_runtime import ai_director_runtime
-        await ai_director_runtime.stop()
-    except Exception:
-        logger.exception("Failed to stop AI Director runtime")
-    try:
-        from app.director.context_sync import context_sync
-        await context_sync.stop()
-    except Exception:
-        logger.exception("Failed to stop context sync")
-    try:
-        from app.identity.audio_capture import audio_capture_service
-        await audio_capture_service.stop()
-    except Exception:
-        logger.exception("Failed to stop audio capture service")
-    try:
-        from app.memory.event_recorder import memory_event_recorder
-        await memory_event_recorder.stop()
-    except Exception:
-        logger.exception("Failed to stop memory event recorder")
-    try:
-        from app.director.scheduler import service_scheduler
-        await service_scheduler.stop()
-    except Exception:
-        logger.exception("Failed to stop service scheduler")
-    try:
-        from app.easyworship.service import easyworship_service
-        await easyworship_service.stop()
-    except Exception:
-        logger.exception("Failed to stop EasyWorship service")
-    try:
-        from app.agents.ollama_discovery import ollama_locator
-        await ollama_locator.stop()
-    except Exception:
-        logger.exception("Failed to stop Ollama discovery")
-    try:
-        from app.director.operator_learning import operator_advance_recorder
-        await operator_advance_recorder.stop()
-    except Exception:
-        logger.exception("Failed to stop operator slide-advance learning")
-    try:
-        from app.director.operator_shots import operator_shot_recorder
-        await operator_shot_recorder.stop()
-    except Exception:
-        logger.exception("Failed to stop operator shot learning")
-    try:
-        from app.director.review import review_recorder
-        await review_recorder.stop()
-    except Exception:
-        logger.exception("Failed to stop review event recorder")
-    await _stop_stream_owners()
-    try:
-        from app.vision.executors import shutdown_all
-
-        shutdown_all()
-    except Exception:
-        logger.exception("Failed to stop perception thread pools")
+        await _attempt(_STOP_SLIDE_VERIFICATION)
+    await _attempt_all(_STOP_SERVICES)
     logger.info("Church Production Director shutting down...")
 
 

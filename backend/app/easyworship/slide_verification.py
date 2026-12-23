@@ -133,6 +133,17 @@ class _Poll(str, Enum):
     UNKNOWN = "unknown"      # OCR unavailable for (nearly) the whole window
 
 
+def _unknown_reason(known: int, no_frame: int, empty: int) -> str:
+    """Why a timed-out poll could not judge the slide."""
+    if known:
+        return "insufficient OCR reads within timeout"
+    if empty:
+        return "OCR returned no text while frames were available"
+    if no_frame:
+        return "no frame from slides capture" if slide_ocr.available else "OCR reader unavailable or no frame"
+    return "insufficient OCR reads within timeout"
+
+
 class SlideVerifier:
     """Tracks the last stable slide text and verifies each commanded change.
 
@@ -210,31 +221,24 @@ class SlideVerifier:
         while self._now() < deadline:
             await self._sleep(poll)
             raw = await self._sample()
-            if raw is None:
-                no_frame += 1
-                prev_norm = None  # stability needs two *consecutive* real reads
-                continue
-            norm = normalize(raw)
+            norm = normalize(raw) if raw is not None else ""
             if not norm:
-                # Device has frames but OCR sees no text (blank/transition or a
-                # reader that cannot see this feed) -- not evidence either way.
-                empty += 1
+                # No frame, or the device has frames but OCR sees no text
+                # (blank/transition or a reader that cannot see this feed):
+                # not evidence either way, and stability needs two
+                # *consecutive* real reads.
+                no_frame += int(raw is None)
+                empty += int(raw is not None)
                 prev_norm = None
                 continue
             known += 1
             last_known = raw
-            if prev_norm is not None and norm == prev_norm and norm != before_norm:
+            if norm == prev_norm and norm != before_norm:
                 return _Poll.VERIFIED, raw, None
             prev_norm = norm
         if known >= 2:
             return _Poll.UNCHANGED, last_known, None
-        if known == 0 and no_frame and not empty:
-            reason = "no frame from slides capture" if slide_ocr.available else "OCR reader unavailable or no frame"
-        elif known == 0 and empty:
-            reason = "OCR returned no text while frames were available"
-        else:
-            reason = "insufficient OCR reads within timeout"
-        return _Poll.UNKNOWN, None, reason
+        return _Poll.UNKNOWN, None, _unknown_reason(known, no_frame, empty)
 
     def _classify(
         self, text: str, song_id: Optional[str], slide_index: Optional[int]
