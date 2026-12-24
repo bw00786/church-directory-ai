@@ -1,0 +1,46 @@
+# Disposable PostgreSQL servers for the memory-migration integration tests
+# (backend/tests/test_memory_database_integration.py). Not for production:
+# data lives in memory and is gone when the containers stop, the ports are
+# bound to loopback only, and the password is a fixed throwaway.
+#
+#   docker compose -f docker-compose.test.yml up -d --wait
+#   cd backend
+#   DISPOSABLE_PG_PLAIN_URL=postgresql+psycopg://postgres:disposable@127.0.0.1:55461/postgres \
+#   DISPOSABLE_PG_VECTOR_URL=postgresql+psycopg://postgres:disposable@127.0.0.1:55462/postgres \
+#     python -m pytest tests/test_memory_database_integration.py
+#   docker compose -f docker-compose.test.yml down
+#
+# "plain" has no pgvector on the server, like a stock PostgreSQL install;
+# "vector" has it. The tests create and drop their own uniquely named
+# databases and touch nothing else.
+
+name: church-director-test-db
+
+services:
+  plain:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_PASSWORD: disposable
+    ports:
+      - "127.0.0.1:55461:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  vector:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_PASSWORD: disposable
+    ports:
+      - "127.0.0.1:55462:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

@@ -299,8 +299,33 @@ def _database() -> dict:
     return result
 
 
+def _memory() -> dict:
+    """Production memory from the gate's cached state: no query is run for a
+    readiness poll. The server's address and error text stay out of the row."""
+    from app.memory.capability import memory_capability
+
+    status = memory_capability.status()
+    state = status["state"]
+    if state == "ready":
+        return _component("ok", "history and similarity search available", state=state)
+    if state == "unknown":
+        return _component("degraded", "not checked yet", state=state)
+    what = "history is recorded; similarity search is off" if status["can_store"] else "nothing is recorded"
+    reason = _MEMORY_REASON.get(status["blocker"] or state, "the memory migration has not been applied")
+    return _component("degraded", f"{what}: {reason}", state=state, blocker=status["blocker"])
+
+
+_MEMORY_REASON = {
+    "unavailable": "the database cannot be reached",
+    "pgvector_not_installed": "pgvector is not installed on the database server",
+    "pgvector_no_privilege": "the database user may not create the pgvector extension",
+    "pgvector_too_old": "pgvector is older than 0.8.0",
+}
+
+
 PROBES: Dict[str, Callable[[], dict]] = {
     "database": _database,
+    "memory": _memory,
     "atem": _atem,
     "livestream": _livestream,
     "cameras": _cameras,

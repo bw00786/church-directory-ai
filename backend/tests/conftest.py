@@ -25,3 +25,14 @@ def _block_unmocked_http(monkeypatch):
 
 	monkeypatch.setattr(httpx.HTTPTransport, "handle_request", blocked)
 	monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", async_blocked)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_memory_capability():
+	"""The memory gate is one object for the process: a test that makes the
+	database fail must not leave it closed for the next test."""
+	from app.memory.capability import memory_capability
+
+	memory_capability.reset()
+	yield
+	memory_capability.reset()

@@ -16,6 +16,7 @@ from app.database.models import ServiceObservation
 from app.database.repositories import MemoryRepository
 from app.memory import production_memory
 from app.memory.embeddings import EmbeddedText, TextEmbedder, _NomicTextEmbedder
+from _database_fakes import FakeDatabase
 from scripts.migrate_memory_vectors import backfill
 
 
@@ -94,8 +95,9 @@ def test_search_parameterization_limit_and_database_order(limit, expected):
     assert memory_vectors.search(session, [1.0, 0.0], hostile_space, limit) == [
         (first, 0.95), (second, 0.25),
     ]
-    setup, query = session.execute.call_args_list
+    setup, limit_time, query = session.execute.call_args_list
     assert str(setup.args[0]) == "SET LOCAL hnsw.iterative_scan = 'strict_order'"
+    assert str(limit_time.args[0]) == "SET LOCAL statement_timeout = 2000"
     assert str(query.args[0]) == memory_vectors.search_sql(2)
     assert hostile_space not in str(query.args[0])
     assert query.args[1] == {"query": "[1.0,0.0]", "space": hostile_space, "limit": expected}
@@ -229,16 +231,13 @@ def test_new_memory_manager_searches_query_with_actual_metadata(manager_dependen
 
 
 def test_migration_builds_partial_cosine_hnsw_indexes_and_bound_version():
-    connection = Mock()
-    connection.execute.return_value.scalar_one.return_value = "0.8.6"
-    engine = Mock()
-    engine.begin.return_value = nullcontext(connection)
+    database = FakeDatabase(available="0.8.6")
     # Prevent even metadata inspection from making a real connection.
     from unittest.mock import patch
-    with patch.object(migrations.Base.metadata, "create_all") as create_all:
-        assert migrations.migrate(engine) == migrations.VERSION
-    create_all.assert_called_once_with(connection)
-    sql = [str(call.args[0]) for call in connection.execute.call_args_list]
+    with patch.object(migrations.Base.metadata, "create_all", side_effect=database.create_all) as create_all:
+        assert migrations.migrate(database) == migrations.VERSION
+    create_all.assert_called_once_with(database)
+    sql = database.sql()
     indexes = [statement for statement in sql if "USING hnsw" in statement]
     assert len(indexes) == len(memory_vectors.INDEXED_DIMENSIONS)
     for dimension, statement in zip(memory_vectors.INDEXED_DIMENSIONS, indexes):
@@ -246,20 +245,21 @@ def test_migration_builds_partial_cosine_hnsw_indexes_and_bound_version():
         assert f"embedding::vector({dimension})) vector_cosine_ops" in statement
         assert f"embedding_space IS NOT NULL AND cardinality(embedding) = {dimension}" in statement
     assert not any("DROP " in statement or "TRUNCATE " in statement for statement in sql)
-    version_call = connection.execute.call_args_list[-1]
-    assert ":version" in str(version_call.args[0])
-    assert version_call.args[1] == {"version": migrations.VERSION}
+    version_sql, version_params = database.statements[-1]
+    assert ":version" in version_sql
+    assert version_params == {"version": migrations.VERSION}
 
 
-def test_migration_rejects_old_pgvector_before_schema_changes():
-    connection = Mock()
-    connection.execute.return_value.scalar_one.return_value = "0.7.4"
-    engine = Mock()
-    engine.begin.return_value = nullcontext(connection)
-    with pytest.raises(RuntimeError, match="0.8.0"):
-        migrations.migrate(engine)
-    sql = [str(call.args[0]) for call in connection.execute.call_args_list]
-    assert not any("ALTER TABLE" in statement or "CREATE INDEX" in statement for statement in sql)
+def test_migration_rejects_old_pgvector_and_builds_no_vector_index():
+    database = FakeDatabase(installed="0.7.4", available="0.7.4")
+    from unittest.mock import patch
+    with patch.object(migrations.Base.metadata, "create_all", side_effect=database.create_all):
+        with pytest.raises(RuntimeError, match="0.8.0") as blocked:
+            migrations.migrate(database)
+    assert blocked.value.blocker == "pgvector_too_old"
+    sql = database.sql()
+    assert not any("USING hnsw" in statement or "CREATE EXTENSION" in statement for statement in sql)
+    assert migrations.VERSION not in database.versions
 
 
 def test_backfill_reembeds_legacy_text_in_batches_with_document_metadata():

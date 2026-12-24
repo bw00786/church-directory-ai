@@ -118,6 +118,9 @@ _START_SERVICES: Tuple[Step, ...] = (
     ("app.identity.audio_capture:audio_capture_service.start", "Failed to start audio capture service"),
     # Record director cue activity into production memory.
     ("app.memory.event_recorder:memory_event_recorder.start", "Failed to start memory event recorder"),
+    # Load the text embedder now, off the loop, so the director's first
+    # cycle does not wait for it.
+    ("app.memory.warmup:memory_warmup.start", "Failed to start embedding warm-up"),
     # The scheduled auto-start loop for the service director.
     ("app.director.scheduler:service_scheduler.start", "Failed to start service scheduler"),
     # EasyWorship slide control (mock, native remote protocol, HTTP agent, or
@@ -163,6 +166,7 @@ _STOP_SERVICES: Tuple[Step, ...] = (
     ("app.director.context_sync:context_sync.stop", "Failed to stop context sync"),
     ("app.identity.audio_capture:audio_capture_service.stop", "Failed to stop audio capture service"),
     ("app.memory.event_recorder:memory_event_recorder.stop", "Failed to stop memory event recorder"),
+    ("app.memory.warmup:memory_warmup.stop", "Failed to stop embedding warm-up"),
     ("app.director.scheduler:service_scheduler.stop", "Failed to stop service scheduler"),
     ("app.easyworship.service:easyworship_service.stop", "Failed to stop EasyWorship service"),
     ("app.agents.ollama_discovery:ollama_locator.stop", "Failed to stop Ollama discovery"),
@@ -230,17 +234,46 @@ def _log_configuration() -> None:
 async def _migrate_database() -> None:
     """Additive schema migrations, best effort. The app keeps running without
     Postgres (memory/history degrade); /health/ready reports it."""
-    if not settings.database_migrate_on_startup:
-        return
-    try:
-        from app.database.cli import migrate as migrate_schema
+    if settings.database_migrate_on_startup:
+        await _run_migration()
+    await _read_memory_capability()
 
+
+async def _run_migration() -> None:
+    from app.database.cli import _reason
+    from app.database.cli import migrate as migrate_schema
+    from app.database.migrations import MigrationBlocked
+
+    try:
         version = await asyncio.wait_for(
             asyncio.to_thread(migrate_schema), timeout=settings.database_startup_timeout_seconds
         )
         logger.info("database schema ready", version=version)
+    except MigrationBlocked as blocked:
+        # History is recorded; similarity search stays off until the server changes.
+        logger.warning(
+            "memory search unavailable: the vector migration is blocked",
+            blocker=blocked.blocker, detail=str(blocked),
+        )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("database unavailable or migration failed; continuing without persistence", error=str(exc))
+        logger.warning("database unavailable or migration failed; continuing without persistence", error=_reason(exc))
+
+
+async def _read_memory_capability() -> None:
+    """Whatever the migration did, read what the database offers (catalog
+    queries only) so memory is gated from the first call."""
+    from app.memory.capability import memory_capability
+
+    try:
+        state = await asyncio.wait_for(
+            asyncio.to_thread(memory_capability.refresh), timeout=settings.database_startup_timeout_seconds
+        )
+        logger.info("production memory capability", state=state, **{
+            key: value for key, value in memory_capability.status().items()
+            if key in ("blocker", "can_store", "can_search")
+        })
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("could not read the memory capability", error=type(exc).__name__)
 
 
 def _register_cameras() -> None:
