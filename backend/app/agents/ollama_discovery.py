@@ -273,6 +273,10 @@ def _reset_llm_clients() -> None:
 
     for factory in (llm.get_llm, llm.get_fast_llm, llm.get_director_llm, llm.get_vision_llm):
         factory.cache_clear()
+    # The model has to be checked and loaded on the server at the new address.
+    from app.agents.director_model import director_model_state
+
+    director_model_state.recheck()
 
 
 ollama_locator = OllamaLocator()

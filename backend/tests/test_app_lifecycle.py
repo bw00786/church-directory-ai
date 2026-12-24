@@ -58,6 +58,7 @@ def test_core_services_start_in_dependency_order():
         "app.mixer.service:mixer_service.start",
         "app.audio.audio_observer:audio_observer.start",
         "app.director.context_sync:context_sync.start",
+        "app.agents.director_model:director_model_state.start",
         "app.director.ai_director_runtime:ai_director_runtime.start",
     ]
     late = [target for target, _ in main._START_SERVICES]

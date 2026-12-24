@@ -42,24 +42,87 @@ SECTION_ORDER = (
 )
 
 # Conservative chars-per-token for mixed prose/JSON on Qwen-class tokenizers.
+# The starting assumption; corrected by what the model reports (below).
 _CHARS_PER_TOKEN = 3.5
+_MIN_CHARS_PER_TOKEN = 2.0
+_MAX_CHARS_PER_TOKEN = 4.5
+# Shorter prompts say little about the tokenizer.
+_CALIBRATION_MIN_CHARS = 400
 # Tokens kept free for the model's reply and chat-template overhead.
 _OUTPUT_RESERVE_TOKENS = 512
+
+# No single item may crowd out the rest: one long transcript line, action
+# entry or remembered moment is cut to these lengths (characters), and no
+# more than this many remembered moments are rendered whatever was retrieved.
+_MAX_TRANSCRIPT_LINE_CHARS = 400
+_MAX_ACTION_CHARS = 200
+_MAX_MEMORY_TEXT_CHARS = 300
+_MAX_MEMORY_ITEMS = 8
 
 SINGING_STATES = {"hymn", "congregational_song", "closing_hymn"}
 
 
+class TokenCalibration:
+    """Characters per token, corrected by the prompt token count the model
+    reports for prompts it was actually sent.
+
+    A denser tokenizer than assumed is believed at once (the estimate must
+    not run low); a sparser one is approached slowly. A count too small to be
+    the whole prompt (a server that reports only the uncached part) falls
+    outside the plausible range and is ignored.
+    """
+
+    def __init__(self) -> None:
+        self.chars_per_token = _CHARS_PER_TOKEN
+        self.samples = 0
+
+    def observe(self, chars: int, tokens: Optional[int]) -> None:
+        if not tokens or tokens <= 0 or chars < _CALIBRATION_MIN_CHARS:
+            return
+        measured = chars / tokens
+        if not _MIN_CHARS_PER_TOKEN <= measured <= _MAX_CHARS_PER_TOKEN:
+            return
+        if measured < self.chars_per_token:
+            self.chars_per_token = measured
+        else:
+            self.chars_per_token += 0.1 * (measured - self.chars_per_token)
+        self.samples += 1
+
+    def reset(self) -> None:
+        self.__init__()
+
+    def status(self) -> dict:
+        return {"chars_per_token": round(self.chars_per_token, 3), "samples": self.samples}
+
+
+token_calibration = TokenCalibration()
+
+
+def _clip(value: Any, limit: int) -> str:
+    text = str(value or "").strip()
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
 def estimate_tokens(text: str) -> int:
-    """Cheap, deterministic token estimate (no tokenizer dependency)."""
+    """Cheap, deterministic token estimate (no tokenizer dependency), using
+    the measured characters per token once the model has reported some."""
     if not text:
         return 0
-    return int(math.ceil(len(text) / _CHARS_PER_TOKEN))
+    return int(math.ceil(len(text) / token_calibration.chars_per_token))
 
 
-def prompt_token_budget(system_prompt_tokens: int = 0) -> int:
-    """Tokens available for the user prompt inside OLLAMA_NUM_CTX."""
-    reserve = max(_OUTPUT_RESERVE_TOKENS, int(getattr(settings, "ai_director_max_tokens", 320) or 320) + 128)
-    return max(512, int(settings.ollama_num_ctx) - system_prompt_tokens - reserve)
+def output_reserve_tokens() -> int:
+    """Tokens kept free for the reply (AI_DIRECTOR_MAX_TOKENS) and the chat
+    template around the two messages."""
+    return max(_OUTPUT_RESERVE_TOKENS, int(getattr(settings, "ai_director_max_tokens", 320) or 320) + 128)
+
+
+def prompt_token_budget(system_prompt_tokens: int = 0, context_tokens: Optional[int] = None) -> int:
+    """Tokens available for the user prompt inside the model's context
+    (``context_tokens``, else OLLAMA_NUM_CTX). Zero or less means nothing
+    fits: the system prompt and the reply reserve already fill the context."""
+    context = int(settings.ollama_num_ctx) if context_tokens is None else int(context_tokens)
+    return context - system_prompt_tokens - output_reserve_tokens()
 
 
 def transcript_confidence_floor() -> float:
@@ -386,7 +449,7 @@ def render_transcript(snapshot: dict, context_lines: Iterable[Any], now: datetim
         conf = entry.get("confidence")
         conf_txt = f" (conf {float(conf):.2f})" if isinstance(conf, (int, float)) else ""
         sing = " [singing]" if entry.get("is_singing") else ""
-        lines.append(f"{age_txt} {entry.get('role') or 'unknown'}{conf_txt}{sing}: {str(entry.get('text') or '').strip()}")
+        lines.append(f"{age_txt} {entry.get('role') or 'unknown'}{conf_txt}{sing}: {_clip(entry.get('text'), _MAX_TRANSCRIPT_LINE_CHARS)}")
     if dropped:
         lines.append(f"({dropped} line(s) below confidence {floor:.2f} hidden)")
     return lines, dropped
@@ -396,7 +459,7 @@ def render_recent_actions(snapshot: dict) -> list[str]:
     actions = snapshot.get("last_actions") or []
     lines = ["Recent actions (oldest first):"]
     if actions:
-        lines.extend(f"- {a}" for a in list(actions)[-8:])
+        lines.extend(f"- {_clip(a, _MAX_ACTION_CHARS)}" for a in list(actions)[-8:])
     else:
         lines.append("- none yet")
     previous = snapshot.get("previous_decision") or snapshot.get("last_decision")
@@ -434,7 +497,7 @@ def render_memory(history: Sequence[dict] | str) -> list[str]:
     if not history:
         return ["None found for this moment."]
     lines = ["Advisory only: past moments can be stale or from a different service. Live signals win."]
-    for item in history:
+    for item in list(history)[:_MAX_MEMORY_ITEMS]:
         meta = item.get("metadata") or {}
         tags = [str(item.get("service_date") or ""), str(item.get("category") or "")]
         if meta.get("service_state"):
@@ -445,7 +508,7 @@ def render_memory(history: Sequence[dict] | str) -> list[str]:
             tags.append(f"outcome={meta['outcome']}")
         sim = item.get("similarity")
         sim_txt = f" (similarity={float(sim):.2f})" if isinstance(sim, (int, float)) else ""
-        lines.append(f"- [{', '.join(t for t in tags if t)}] {str(item.get('text') or '').strip()}{sim_txt}")
+        lines.append(f"- [{', '.join(t for t in tags if t)}] {_clip(item.get('text'), _MAX_MEMORY_TEXT_CHARS)}{sim_txt}")
     return lines
 
 
@@ -460,6 +523,9 @@ class PromptBuild:
     budget: int
     trimmed: list[str] = field(default_factory=list)
     dropped_transcript_lines: int = 0
+    # False when the prompt is still over the budget after every trim. Such a
+    # prompt must not be sent: the server would cut it to fit, from the top.
+    fits: bool = True
 
 
 def _assemble(sections: dict[str, str]) -> str:
@@ -469,6 +535,90 @@ def _assemble(sections: dict[str, str]) -> str:
         parts.append(f"=== {name} ===\n{body}")
     parts.append("=== DECIDE ===\nReturn exactly one JSON object matching the OUTPUT SPEC. What should happen next?")
     return "\n\n".join(parts)
+
+
+_TRIMMED_NOTE = "None (left out to fit the context window)."
+_MIN_HOUSE_RULES_CHARS = 200
+
+
+@dataclass
+class _Draft:
+    """The sections being fitted, and what each trimming step needs."""
+
+    snapshot: dict
+    context_lines: Any
+    now: datetime
+    floor: float
+    rules: str
+    history: Any
+    house_style: Sequence[str]
+    sections: dict[str, str]
+    budget: int
+    dropped: int = 0
+
+    def tokens(self) -> int:
+        return estimate_tokens(_assemble(self.sections))
+
+    def set_transcript(self, limit: int) -> None:
+        lines, self.dropped = render_transcript(self.snapshot, self.context_lines, self.now,
+                                                floor=self.floor, limit=limit)
+        self.sections["RECENT TRANSCRIPT"] = "\n".join(lines)
+
+
+def _trim_memory(draft: _Draft) -> bool:
+    if isinstance(draft.history, str) or len(draft.history) <= 2:
+        return False
+    draft.sections["MEMORY"] = "\n".join(render_memory(list(draft.history)[:2]))
+    return True
+
+
+def _trim_transcript(draft: _Draft) -> bool:
+    draft.set_transcript(4)
+    return True
+
+
+def _drop_house_style(draft: _Draft) -> bool:
+    if not draft.house_style:
+        return False
+    draft.sections["HOUSE RULES"] = "\n".join(render_house_rules(draft.rules, ()))
+    return True
+
+
+def _drop_memory(draft: _Draft) -> bool:
+    if isinstance(draft.history, str) or not draft.history:
+        return False
+    draft.sections["MEMORY"] = _TRIMMED_NOTE
+    return True
+
+
+def _last_transcript_line(draft: _Draft) -> bool:
+    draft.set_transcript(1)
+    return True
+
+
+def _truncate_house_rules(draft: _Draft) -> bool:
+    excess = draft.tokens() - draft.budget
+    allowed = max(_MIN_HOUSE_RULES_CHARS, int(len(draft.rules) - excess * token_calibration.chars_per_token))
+    if allowed >= len(draft.rules):
+        return False
+    draft.sections["HOUSE RULES"] = (
+        draft.rules[:allowed].rstrip() + "\n(house rules truncated to fit the context window)"
+    )
+    return True
+
+
+# What is given up first when the prompt is too long: retrieved memory and
+# transcript (advisory, and the transcript's newest lines are kept longest),
+# then learned style, and the operator's house rules last. TIMING, WHO IS
+# SPEAKING, PLAN CURSOR, ON AIR, VISION and RECENT ACTIONS are never trimmed.
+_TRIM_STEPS = (
+    ("memory", _trim_memory),
+    ("transcript", _trim_transcript),
+    ("house_style", _drop_house_style),
+    ("memory_dropped", _drop_memory),
+    ("transcript_last_line", _last_transcript_line),
+    ("house_rules", _truncate_house_rules),
+)
 
 
 def build_director_prompt(
@@ -487,6 +637,7 @@ def build_director_prompt(
     floor = transcript_confidence_floor() if transcript_floor is None else transcript_floor
     rules = load_house_rules() if house_rules is None else house_rules
     budget = prompt_token_budget() if token_budget is None else token_budget
+    context_lines = list(context_lines)
 
     transcript_lines, dropped = render_transcript(snapshot, context_lines, now, floor=floor)
     sections = {
@@ -500,32 +651,16 @@ def build_director_prompt(
         "HOUSE RULES": "\n".join(render_house_rules(rules, house_style)),
         "MEMORY": "\n".join(render_memory(history)),
     }
+    draft = _Draft(snapshot, context_lines, now, floor, rules, history, house_style, sections, budget, dropped)
     trimmed: list[str] = []
+    for name, step in _TRIM_STEPS:
+        if draft.tokens() <= budget:
+            break
+        if step(draft):
+            trimmed.append(name)
+
     text = _assemble(sections)
     estimate = estimate_tokens(text)
-
-    # Trim the bulkiest, least decision-critical material first.
-    if estimate > budget and not isinstance(history, str) and len(history) > 2:
-        sections["MEMORY"] = "\n".join(render_memory(list(history)[:2]))
-        trimmed.append("memory")
-        text = _assemble(sections); estimate = estimate_tokens(text)
-    if estimate > budget:
-        short_lines, dropped = render_transcript(snapshot, context_lines, now, floor=floor, limit=4)
-        sections["RECENT TRANSCRIPT"] = "\n".join(short_lines)
-        trimmed.append("transcript")
-        text = _assemble(sections); estimate = estimate_tokens(text)
-    if estimate > budget and house_style:
-        sections["HOUSE RULES"] = "\n".join(render_house_rules(rules, ()))
-        trimmed.append("house_style")
-        text = _assemble(sections); estimate = estimate_tokens(text)
-    if estimate > budget:
-        allowed_chars = max(200, int(len(rules) - (estimate - budget) * _CHARS_PER_TOKEN))
-        sections["HOUSE RULES"] = rules[:allowed_chars].rstrip() + "\n(house rules truncated to fit the context window)"
-        trimmed.append("house_rules")
-        text = _assemble(sections); estimate = estimate_tokens(text)
-    if estimate > budget:
-        logger.warning("AI Director prompt exceeds the context budget even after trimming",
-                       tokens=estimate, budget=budget)
-
+    fits = estimate <= budget
     return PromptBuild(text=text, sections=sections, token_estimate=estimate, budget=budget,
-                       trimmed=trimmed, dropped_transcript_lines=dropped)
+                       trimmed=trimmed, dropped_transcript_lines=draft.dropped, fits=fits)

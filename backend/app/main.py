@@ -105,6 +105,10 @@ _START_CORE: Tuple[Step, ...] = (
     # Keep the AI's ServiceContext current from hard signals (ATEM, EasyWorship,
     # VAD, cue engine) before the decision loop starts reading it.
     ("app.director.context_sync:context_sync.start", "Failed to start context sync"),
+    # Check the director's model tag and load it, in the background and with
+    # a time limit of its own, before the decision loop's first cycle: a cold
+    # load inside a cycle's deadline is otherwise reported as a failure.
+    ("app.agents.director_model:director_model_state.start", "Failed to start AI Director model warm-up"),
     ("app.director.ai_director_runtime:ai_director_runtime.start", "Failed to start AI Director runtime"),
 )
 
@@ -167,6 +171,7 @@ _STOP_SERVICES: Tuple[Step, ...] = (
     ("app.identity.audio_capture:audio_capture_service.stop", "Failed to stop audio capture service"),
     ("app.memory.event_recorder:memory_event_recorder.stop", "Failed to stop memory event recorder"),
     ("app.memory.warmup:memory_warmup.stop", "Failed to stop embedding warm-up"),
+    ("app.agents.director_model:director_model_state.stop", "Failed to stop AI Director model warm-up"),
     ("app.director.scheduler:service_scheduler.stop", "Failed to stop service scheduler"),
     ("app.easyworship.service:easyworship_service.stop", "Failed to stop EasyWorship service"),
     ("app.agents.ollama_discovery:ollama_locator.stop", "Failed to stop Ollama discovery"),

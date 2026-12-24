@@ -36,3 +36,18 @@ def _fresh_memory_capability():
 	memory_capability.reset()
 	yield
 	memory_capability.reset()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_director_model():
+	"""The director's model state and token calibration are process-wide: a
+	test that reports a missing model or a dense tokenizer must not change
+	the next test's cycles or prompt budget."""
+	from app.agents.director_model import director_model_state
+	from app.ai.prompt_builder import token_calibration
+
+	director_model_state.reset()
+	token_calibration.reset()
+	yield
+	director_model_state.reset()
+	token_calibration.reset()

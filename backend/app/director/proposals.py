@@ -203,7 +203,10 @@ class ProposalQueue:
         source: str = DEFAULT_SOURCE,
         *,
         cycle_id: Optional[str] = None,
+        age_seconds: float = 0.0,
     ) -> SubmitResult:
+        """``age_seconds``: how old the action already is (a model decision
+        is as old as the context it was computed from), counted against its TTL."""
         now = self._now()
         expired = self.expire(now)
         category = category_for(action.type)
@@ -240,8 +243,8 @@ class ProposalQueue:
             action=action,
             source=source,
             category=category,
-            created_at=now,
-            expires_at=now + _ttl_seconds(),
+            created_at=now - max(0.0, age_seconds),
+            expires_at=now - max(0.0, age_seconds) + _ttl_seconds(),
             cycle_id=cycle_id,
         )
         self._pending.append(proposal)

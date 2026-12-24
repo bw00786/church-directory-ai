@@ -198,17 +198,43 @@ def _ollama() -> dict:
     return _component("ok", f"configured ({info.get('source') or 'static'})")
 
 
+# Fixed wording only: /health/ is served without a login, so no model tag,
+# address or error text goes into this row.
+_MODEL_PROBLEM = {
+    "checking": "model warming up",
+    "warming": "model warming up",
+    "missing": "configured model is not installed on the Ollama server",
+    "unsuitable": "configured model does not generate text",
+    "unreachable": "Ollama not answering",
+    "failed": "model warm-up failed",
+}
+
+
+def _director_problem(runtime: Any) -> str:
+    from app.agents.director_model import director_model_state
+    from app.agents.llm import director_backoff
+
+    problem = _MODEL_PROBLEM.get(director_model_state.state, "")
+    if not problem and director_backoff.degraded:
+        problem = "inference failing; retrying with backoff"
+    if not problem and getattr(runtime, "advisory_only", False):
+        problem = "approval-only: model too slow to act unapproved"
+    return problem
+
+
 def _ai_director() -> dict:
     from app.director.ai_director_runtime import ai_director_runtime
 
     if not settings.enable_ai_director:
         return _component("off", "disabled")
     running = bool(getattr(ai_director_runtime, "_task", None)) or bool(getattr(ai_director_runtime, "running", False))
-    degraded = bool(getattr(ai_director_runtime, "degraded", False))
     mode = getattr(ai_director_runtime, "mode", "unknown")
     if not running:
         return _component("down", "runtime not running", mode=mode)
-    return _component("degraded" if degraded else "ok", f"mode {mode}", mode=mode)
+    problem = _director_problem(ai_director_runtime)
+    degraded = bool(problem) or bool(getattr(ai_director_runtime, "degraded", False))
+    detail = f"mode {mode}: {problem}" if problem else f"mode {mode}"
+    return _component("degraded" if degraded else "ok", detail, mode=mode)
 
 
 def _slide_verification() -> dict:
