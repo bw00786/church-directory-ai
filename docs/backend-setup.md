@@ -162,7 +162,7 @@ backend's own /24) for port 11434. A host counts only if `/api/tags` answers
 like Ollama; one with `OLLAMA_MODEL` installed wins. It re-checks every
 `OLLAMA_DISCOVERY_INTERVAL_SECONDS` and right after a failed call, so a new
 lease heals without a restart; `GET /health/ollama` shows the result under
-`discovery`. Setting `OLLAMA_BASE_URL` turns discovery off. The EasyWorship
+`discovery` (with a key, once API keys are configured). Setting `OLLAMA_BASE_URL` turns discovery off. The EasyWorship
 remote driver likewise rediscovers the PC over mDNS when a discovered address
 stops answering. On the EasyWorship PC set the Windows environment
 variable `OLLAMA_HOST=0.0.0.0:11434`, restart Ollama, and allow inbound TCP
@@ -431,11 +431,18 @@ Python 3.11+ environment and PostgreSQL settings loaded. It requires pgvector
 **0.8.0+** to be installed on the server; its extension is named `vector`.
 
 ```bash
-python scripts/migrate_memory_vectors.py
+python -m app.database.cli status      # read-only: what the server offers, what is applied
+python -m app.database.cli migrate     # exit 0 complete, 3 vector part blocked, 1 failed
+python scripts/migrate_memory_vectors.py   # the same migration (kept)
 
 # Explicitly re-embed unlabelled legacy text using the configured provider
 python scripts/migrate_memory_vectors.py --backfill
 ```
+
+On a server without pgvector the relational part is still applied and the
+backend runs with history but without similarity search. Installing
+pgvector, the backup and restore check, the capability states and the
+rollback are in [memory-database.md](memory-database.md).
 
 The migration creates missing application tables, adds nullable
 `embedding_space` to `memory_service_observations`, and creates partial cosine

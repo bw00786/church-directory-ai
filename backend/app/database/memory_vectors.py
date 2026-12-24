@@ -34,6 +34,13 @@ def _filter_clauses(filters: dict | None) -> str:
     return "".join(f"\n          AND {FILTER_SQL[key]}" for key in sorted(filters))
 
 
+def search_timeout_ms() -> int:
+    """MEMORY_SEARCH_TIMEOUT_MS as a plain integer of milliseconds."""
+    from app.config import settings
+
+    return max(50, min(60000, int(settings.memory_search_timeout_ms)))
+
+
 def search_sql(dimension: int, filters: dict | None = None) -> str:
     if type(dimension) is not int or not 1 <= dimension <= 16000:
         raise ValueError("Invalid vector dimension")
@@ -61,6 +68,8 @@ def search(session, vector: list[float], space: str, limit: int, filters: dict |
     for key, value in (filters or {}).items():
         params[key] = str(value)
     session.execute(text("SET LOCAL hnsw.iterative_scan = 'strict_order'"))
+    # SET takes no bound parameter; the value is a validated integer setting.
+    session.execute(text(f"SET LOCAL statement_timeout = {search_timeout_ms()}"))
     rows = session.execute(text(search_sql(dimension, filters)), params).all()
     if not rows:
         return []

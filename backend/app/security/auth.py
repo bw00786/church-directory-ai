@@ -120,8 +120,14 @@ def resolve_role(token: str | None) -> str | None:
     return None
 
 
-def extract_token(headers: list[tuple[bytes, bytes]], query_string: bytes, *, allow_query: bool) -> str | None:
-    """Pull the key from X-API-Key, Authorization: Bearer, or (WebSockets) ?token=."""
+def _bearer_credential(value: bytes) -> str | None:
+    scheme, _, credential = value.decode("latin-1").strip().partition(" ")
+    credential = credential.strip()
+    return credential if scheme.lower() == "bearer" and credential else None
+
+
+def _header_token(headers: list[tuple[bytes, bytes]]) -> str | None:
+    """X-API-Key wherever it appears, else the first usable Bearer credential."""
     bearer: str | None = None
     for name, value in headers:
         if name == b"x-api-key":
@@ -129,16 +135,22 @@ def extract_token(headers: list[tuple[bytes, bytes]], query_string: bytes, *, al
             if token:
                 return token
         elif name == b"authorization" and bearer is None:
-            raw = value.decode("latin-1").strip()
-            scheme, _, credential = raw.partition(" ")
-            if scheme.lower() == "bearer" and credential.strip():
-                bearer = credential.strip()
-    if bearer:
-        return bearer
+            bearer = _bearer_credential(value)
+    return bearer
+
+
+def _query_token(query_string: bytes) -> str | None:
+    values = parse_qs(query_string.decode("latin-1"), keep_blank_values=False).get("token")
+    return values[0] if values and values[0] else None
+
+
+def extract_token(headers: list[tuple[bytes, bytes]], query_string: bytes, *, allow_query: bool) -> str | None:
+    """Pull the key from X-API-Key, Authorization: Bearer, or (WebSockets) ?token=."""
+    token = _header_token(headers)
+    if token:
+        return token
     if allow_query and query_string:
-        values = parse_qs(query_string.decode("latin-1"), keep_blank_values=False).get("token")
-        if values and values[0]:
-            return values[0]
+        return _query_token(query_string)
     return None
 
 
@@ -159,6 +171,22 @@ def _is_read(path: str, method: str, is_websocket: bool) -> bool:
     return method.upper() in SAFE_METHODS
 
 
+def _without_keys() -> AuthDecision:
+    """No key is configured: open on loopback (dev mode), closed anywhere else."""
+    if is_loopback_host(settings.api_host):
+        _warn_dev_mode_once()
+        return AuthDecision.allow(ROLE_ADMIN)
+    return AuthDecision.deny(503, KEYS_NOT_CONFIGURED)
+
+
+def _without_role(token: str | None, path: str, method: str, is_websocket: bool) -> AuthDecision:
+    """No key, or one that matches nothing: a read may be allowed without a
+    key when the setting says so; a wrong key never is."""
+    if token is None and settings.api_allow_unauthenticated_reads and _is_read(path, method, is_websocket):
+        return AuthDecision.allow(ROLE_VIEWER)
+    return AuthDecision.deny(401, MISSING_KEY if token is None else INVALID_KEY)
+
+
 def authorize(scope: Scope) -> AuthDecision:
     """Decide whether an HTTP/WebSocket scope may proceed and with which role."""
     is_websocket = scope["type"] == "websocket"
@@ -173,21 +201,28 @@ def authorize(scope: Scope) -> AuthDecision:
         return AuthDecision.allow(ROLE_ANONYMOUS)
 
     if not keys_configured():
-        if is_loopback_host(settings.api_host):
-            _warn_dev_mode_once()
-            return AuthDecision.allow(ROLE_ADMIN)
-        return AuthDecision.deny(503, KEYS_NOT_CONFIGURED)
+        return _without_keys()
 
     token = extract_token(scope.get("headers", []), scope.get("query_string", b""), allow_query=is_websocket)
     role = resolve_role(token)
     if role is None:
-        if token is None and settings.api_allow_unauthenticated_reads and _is_read(path, method, is_websocket):
-            return AuthDecision.allow(ROLE_VIEWER)
-        return AuthDecision.deny(401, MISSING_KEY if token is None else INVALID_KEY)
+        return _without_role(token, path, method, is_websocket)
 
     if is_admin_only(path, method) and role != ROLE_ADMIN:
         return AuthDecision.deny(403, ADMIN_REQUIRED)
     return AuthDecision.allow(role)
+
+
+def may_read_protected(scope: Scope) -> bool:
+    """Would this request be allowed to read a protected path? A public
+    path uses it to decide how much to say: the caller got in without a key
+    either way, but only some callers may see what a protected path shows."""
+    if not settings.api_auth_enabled or settings.api_allow_unauthenticated_reads:
+        return True
+    if not keys_configured():
+        return is_loopback_host(settings.api_host)
+    token = extract_token(scope.get("headers", []), scope.get("query_string", b""), allow_query=False)
+    return resolve_role(token) is not None
 
 
 class ApiKeyAuthMiddleware:
@@ -238,7 +273,12 @@ def startup_auth_check() -> list[str]:
         else:
             problems.append(KEYS_NOT_CONFIGURED)
         return problems
+    return _key_problems()
 
+
+def _key_problems() -> list[str]:
+    """What is wrong with the keys that are configured."""
+    problems: list[str] = []
     if not settings.api_admin_key:
         problems.append(
             "API_ADMIN_KEY is empty: admin-only endpoints "

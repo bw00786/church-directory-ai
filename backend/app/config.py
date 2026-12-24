@@ -99,6 +99,7 @@ class Settings(BaseSettings):
     postgres_password: str = "changeme"
     postgres_pool_size: int = 10
     postgres_max_overflow: int = 20
+    postgres_connect_timeout_seconds: int = Field(default=5, ge=1, le=60)
     # Run the additive schema migrations (app.database.migrations) at startup.
     # Failure is logged and reported by /health/ready, never fatal.
     database_migrate_on_startup: bool = True
@@ -168,6 +169,12 @@ class Settings(BaseSettings):
     # Pin a specific revision (git commit) for reproducibility/supply-chain
     # safety -- loading uses trust_remote_code=True (see app.memory.embeddings).
     nomic_model_revision: str = ""
+    # Load the embedder at startup, off the event loop, with its own limit
+    # (app.memory.warmup). The AI director does not wait for it.
+    embedding_warmup_on_startup: bool = True
+    embedding_warmup_timeout_seconds: float = Field(default=120.0, gt=0, le=1800)
+    # Longest one similarity search may run on the database (statement_timeout).
+    memory_search_timeout_ms: int = Field(default=2000, ge=50, le=60000)
 
     # Production Policy
     autonomous_camera_switching: bool = True
@@ -454,6 +461,16 @@ class Settings(BaseSettings):
     ai_director_model: str = ""                                   # empty => ollama_fast_model
     ai_director_deadline_seconds: float = Field(default=3.0, gt=0, le=60)
     ai_director_max_tokens: int = Field(default=320, ge=32, le=4096)  # capped by llm_max_tokens
+    # Load the director's model before the first cycle, with a time limit of
+    # its own (a cold load takes far longer than one cycle's deadline).
+    ai_director_warmup_on_startup: bool = True
+    ai_director_warmup_timeout_seconds: float = Field(default=120.0, gt=0, le=1800)
+    # Memory retrieval for the prompt may take this long; past it the cycle
+    # goes on without memory.
+    ai_director_retrieval_timeout_seconds: float = Field(default=1.0, gt=0, le=30)
+    # A decision slower than this, or a model whose recent 95th-percentile
+    # latency is, is queued for approval even in ai_directed mode. 0 = no limit.
+    ai_director_autonomous_max_latency_seconds: float = Field(default=5.0, ge=0, le=120)
     ai_director_house_rules_file: str = "data/house-rules.md"     # operator-editable HOUSE RULES block
     ai_director_transcript_min_confidence: float = Field(default=0.3, ge=0, le=1)  # hide lines below
     # Proposal queue (app/director/proposals.py): one queue for every AI-runtime

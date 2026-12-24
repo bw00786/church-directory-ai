@@ -65,15 +65,14 @@ def test_repository_passes_metadata_and_filters(monkeypatch):
 
 
 def test_migration_adds_metadata_column_and_index():
-    connection = Mock()
-    connection.execute.return_value.scalar_one.return_value = "0.8.6"
-    engine = Mock()
-    engine.begin.return_value = nullcontext(connection)
     from unittest.mock import patch
 
-    with patch.object(migrations.Base.metadata, "create_all"):
-        assert migrations.migrate(engine) == migrations.VERSION
-    sql = [str(call.args[0]) for call in connection.execute.call_args_list]
+    from _database_fakes import FakeDatabase
+
+    database = FakeDatabase(available="0.8.6")
+    with patch.object(migrations.Base.metadata, "create_all", side_effect=database.create_all):
+        assert migrations.migrate(database) == migrations.VERSION
+    sql = database.sql()
     assert any("ADD COLUMN IF NOT EXISTS metadata jsonb" in s for s in sql)
     assert any("memory_metadata_state_idx" in s for s in sql)
     assert migrations.VERSION == "20261030_memory_structured_metadata_v1"

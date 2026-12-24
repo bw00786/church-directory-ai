@@ -18,6 +18,7 @@ available as the manual/fallback script.
 import asyncio
 import contextlib
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Union
 
@@ -29,7 +30,7 @@ from app.director.action_models import CAMERA_ACTION_TYPES, ActionResult, Direct
 from app.director.autonomy import adaptive_confidence, evidence_fusion, learning_recorder
 from app.director.phase import phase_reconciler
 from app.director.predictive_ptz import predictive_preview
-from app.director.proposals import Proposal, ProposalQueue, normalize_source
+from app.director.proposals import Proposal, ProposalQueue, effect_key, normalize_source
 from app.director.service_end import run_shutdown_bundle, service_end_recognizer
 from app.director.text_follower import song_follower_service
 from app.domain.service_context import TranscriptLine, service_context
@@ -63,6 +64,20 @@ _BASE_THRESHOLDS = {
     "slide_change": lambda: settings.confidence_slide_change,
     "atem_transition": lambda: settings.confidence_atem_transition,
 }
+
+
+@dataclass(frozen=True)
+class _Staleness:
+    """Whether a decision may still be acted on, and why not."""
+
+    reason: Optional[str]
+    drift: Optional[int]
+    max_drift: int
+    current_version: Optional[int]
+
+    @property
+    def stale(self) -> bool:
+        return self.reason is not None
 
 
 def _to_director_action(spec: DirectorActionSpec, decision: DirectorDecision) -> Optional[DirectorAction]:
@@ -121,6 +136,16 @@ class AIDirectorRuntime:
         self._last_cycle: dict = {}
         # Operator pause: the mode to restore on resume (None = not paused).
         self._paused_from: Optional[str] = None
+        # Program changes seen (any source): one during a decision makes it stale.
+        self._program_changes = 0
+        self._nudged_at: Optional[float] = None
+        # Why model decisions are queued for approval in ai_directed mode (None = they are not).
+        self._advisory: Optional[str] = None
+        # Proposals queued for approval only because the model was slow: a
+        # later decision made in time replaces them.
+        self._advisory_ids: set = set()
+        # Proposals being executed right now, so two callers never run one twice.
+        self._executing: set = set()
 
     # -- mode ---------------------------------------------------------------------
     @property
@@ -132,6 +157,8 @@ class AIDirectorRuntime:
             raise ValueError(f"Invalid AI Director mode: {mode}")
         # An explicit mode choice ends any pause.
         self._paused_from = None
+        if mode != "ai_directed":
+            self._drop_held("the operator changed the AI Director mode")
         self._mode = mode
         event_bus.publish({"event": "AI_DIRECTOR_MODE_CHANGED", "payload": {"mode": mode}})
 
@@ -151,6 +178,7 @@ class AIDirectorRuntime:
         if self._paused_from is None:
             self._paused_from = self._mode
             self._mode = "manual"
+            self._drop_held("the operator paused the AI Director")
             event_bus.publish({"event": "AI_DIRECTOR_MODE_CHANGED", "payload": {"mode": "manual"}})
             event_bus.publish(
                 {"event": "AI_DIRECTOR_PAUSED", "payload": {"mode": "manual", "paused_from": self._paused_from}}
@@ -172,8 +200,16 @@ class AIDirectorRuntime:
     def pause_state(self) -> dict:
         return {"mode": self._mode, "paused": self.paused, "paused_from": self._paused_from}
 
+    @property
+    def advisory_only(self) -> bool:
+        """ai_directed, but the model's actions wait for approval (too slow)."""
+        return self._mode == "ai_directed" and self._advisory is not None
+
     def nudge(self) -> None:
-        """Request an immediate decision cycle (Phase 2 event-driven)."""
+        """Request an immediate decision cycle (Phase 2 event-driven). Nudges
+        that arrive before the cycle starts are answered by that one cycle."""
+        if self._nudged_at is None:
+            self._nudged_at = time.monotonic()
         self._wake.set()
 
     def _engine(self) -> ActionEngine:
@@ -202,8 +238,19 @@ class AIDirectorRuntime:
             "paused_from": self._paused_from,
             "pending_actions": self.pending_proposals(),
             "last_cycle": dict(self._last_cycle),
+            "autonomy": {
+                "advisory_only": self._advisory is not None,
+                "reason": self._advisory,
+                "max_latency_seconds": settings.ai_director_autonomous_max_latency_seconds,
+            },
+            "inference": self._inference_status(),
             "adaptive_confidence": adaptive_confidence.status(_bases(), service_context.state.value),
         }
+
+    @staticmethod
+    def _inference_status() -> dict:
+        report = getattr(ai_service_director, "status", None)
+        return report() if callable(report) else {}
 
     # -- lifecycle ------------------------------------------------------------------
     async def start(self) -> None:
@@ -270,26 +317,34 @@ class AIDirectorRuntime:
                 if not isinstance(message, dict):
                     continue
                 event = message.get("event")
-                payload = message.get("payload") or {}
                 try:
-                    self.observe_event(event, payload)
+                    self.observe_event(event, message.get("payload") or {})
                 except Exception:
                     logger.debug("AI Director event observation failed", event=event, exc_info=True)
-                if not settings.ai_director_event_driven or event not in NUDGE_EVENTS:
-                    continue
-                now = time.monotonic()
-                if now - self._last_nudge_at >= settings.ai_director_event_min_interval_seconds:
-                    self._last_nudge_at = now
-                    self.nudge()
+                self._nudge_for(event)
         except asyncio.CancelledError:
             raise
         finally:
             with contextlib.suppress(Exception):
                 await event_bus.unsubscribe(queue)
 
+    def _nudge_for(self, event: Optional[str]) -> None:
+        """Wake the decision loop for a key event, at most once per debounce interval."""
+        if not settings.ai_director_event_driven or event not in NUDGE_EVENTS:
+            return
+        now = time.monotonic()
+        if now - self._last_nudge_at >= settings.ai_director_event_min_interval_seconds:
+            self._last_nudge_at = now
+            self.nudge()
+
     def observe_event(self, event: Optional[str], payload: dict) -> None:
         """Bus events the pacing rules and the recent-effects ledger depend on."""
         if event == "PROGRAM_CHANGED":
+            self._program_changes += 1
+            # A cut waiting out its hold was right for the picture before
+            # this change, whoever made it. The model proposes again if it
+            # still wants it.
+            self._drop_held("the program output changed while this was waiting")
             commanded = bool(payload.get("commanded"))
             self._engine().note_program_change(commanded=commanded)
             if commanded:
@@ -370,6 +425,13 @@ class AIDirectorRuntime:
         stale = self.queue.remove_where(lambda p: song_follower_service.is_stale(p.action))
         self._publish_dropped(stale, "stale slide advance (live slide changed)")
 
+    def _drop_held(self, reason: str) -> None:
+        """Drop proposals that are waiting to run by themselves (held by a
+        pacing rule). Ones waiting for the operator's approval stay."""
+        held = {proposal.id for proposal in self.queue.held()}
+        if held:
+            self._publish_dropped(self.queue.remove_where(lambda p: p.id in held), reason)
+
     def _expire(self) -> None:
         self._publish_dropped(self.queue.expire(), "expired")
 
@@ -393,46 +455,145 @@ class AIDirectorRuntime:
     async def tick(self) -> DirectorDecision:
         """Run one decision cycle. Exposed directly for tests/replay mode."""
         started = time.perf_counter()
+        queue_ms = self._take_queue_ms()
+        program_changes = self._program_changes
         previous_cycle = getattr(ai_service_director, "last_cycle_id", None)
-        try:
-            decision = await ai_service_director.decide(service_context)
-        except Exception as e:  # the reasoner should never raise; keep the loop alive
-            logger.exception("AI Director decide() failed")
-            decision = DirectorDecision(
-                decision="continue", confidence=0.0, reason=f"AI Director failed: {type(e).__name__}"
-            )
+        decision = await self._decide()
         measured_ms = int((time.perf_counter() - started) * 1000)
         latency_ms = decision.latency_ms if decision.latency_ms is not None else measured_ms
-
-        # A cycle id for *every* cycle. The reasoner only exposes its id after a
-        # successful parse, so a failed cycle would otherwise be attributed to
-        # the previous successful one.
-        director_cycle = getattr(ai_service_director, "last_cycle_id", None)
-        cycle_id = director_cycle if (director_cycle and director_cycle != previous_cycle) else cycle_log.new_cycle_id()
+        cycle_id = self._cycle_id_for(decision, previous_cycle)
         self._last_cycle_id = cycle_id
 
+        staleness = self._staleness(decision, program_changes)
+        advisory = self._advisory_reason(latency_ms)
+        self._record_cycle(decision, cycle_id, latency_ms, staleness, queue_ms=queue_ms, advisory=advisory)
+        phase_payload = None
+        if staleness.stale:
+            self._publish_stale(decision, cycle_id, latency_ms, staleness)
+        else:
+            phase_payload = self._reconcile_phase(decision, cycle_id)
+
+        event_bus.publish({"event": "AI_DECISION", "payload": service_context.last_decision})
+        cycle_log.log_cycle(
+            cycle_id,
+            latency_ms=latency_ms,
+            context_version=decision.context_version,
+            current_version=staleness.current_version,
+            stale=staleness.stale,
+            mode=self._mode,
+            decision=decision.model_dump(mode="json"),
+            phase=phase_payload,
+        )
+
+        self._feed_autonomy()
+        self._expire()
+        await self._retry_held()
+
+        decision_actions: List[DirectorAction] = []
+        if not staleness.stale:
+            decision_actions = [
+                a for a in (_to_director_action(spec, decision) for spec in decision.actions) if a
+            ]
+        # The model's actions are as old as the context they were computed
+        # from and may be approval-only; the service-end recognizer's are
+        # neither (it reads hard signals, not the model).
+        proposal = service_end_recognizer.evaluate()
+        action_age = time.perf_counter() - started
+        self._last_cycle["action_age_ms"] = int(action_age * 1000)
+        await self._route(decision_actions, source="ai_director", advisory=advisory, age_seconds=action_age)
+        await self._route(list(proposal.actions) if proposal else [], source="ai_director")
+        return decision
+
+    async def _decide(self) -> DirectorDecision:
+        try:
+            return await ai_service_director.decide(service_context)
+        except Exception as e:  # the reasoner should never raise; keep the loop alive
+            logger.exception("AI Director decide() failed")
+            return DirectorDecision(
+                decision="continue", confidence=0.0, reason=f"AI Director failed: {type(e).__name__}"
+            )
+
+    def _take_queue_ms(self) -> Optional[int]:
+        """How long the event that asked for this cycle waited for it."""
+        nudged_at, self._nudged_at = self._nudged_at, None
+        return None if nudged_at is None else int((time.monotonic() - nudged_at) * 1000)
+
+    @staticmethod
+    def _cycle_id_for(decision: DirectorDecision, previous_cycle: Optional[str]) -> str:
+        """A cycle id for *every* cycle: the decision's own, else the
+        reasoner's if it issued a new one, else a fresh one, so a failed
+        cycle is never attributed to the previous successful one."""
+        if decision.cycle_id:
+            return decision.cycle_id
+        director_cycle = getattr(ai_service_director, "last_cycle_id", None)
+        if director_cycle and director_cycle != previous_cycle:
+            return director_cycle
+        return cycle_log.new_cycle_id()
+
+    def _staleness(self, decision: DirectorDecision, program_changes_before: int) -> _Staleness:
+        """Stale when the context has moved on too far, or when the program
+        output changed (operator, cue engine or anything else) while the
+        model was deciding what to do with the old one."""
         current_version = getattr(service_context, "version", None)
         drift = None
         if decision.context_version is not None and current_version is not None:
             drift = int(current_version) - int(decision.context_version)
         max_drift = int(getattr(settings, "ai_director_max_context_drift", 3))
-        stale = drift is not None and drift > max_drift
+        reason = None
+        if drift is not None and drift > max_drift:
+            reason = "context_drift"
+        elif decision.actions and self._program_changes != program_changes_before:
+            reason = "program_changed"
+        return _Staleness(reason, drift, max_drift, current_version)
 
-        decision_payload = {
+    def _advisory_reason(self, latency_ms: int) -> Optional[str]:
+        """Why this cycle's model actions wait for approval in ai_directed
+        mode: the model has been too slow to act on unseen (95th percentile
+        of its recent cycles, timeouts included), or this decision was."""
+        limit = float(settings.ai_director_autonomous_max_latency_seconds)
+        self._set_advisory(self._slow_model_reason(limit))
+        if self._mode != "ai_directed":
+            return None
+        if self._advisory is None and 0 < limit * 1000 < latency_ms:
+            return f"decision took {latency_ms / 1000:.1f}s, over the {limit:g}s limit"
+        return self._advisory
+
+    @staticmethod
+    def _slow_model_reason(limit: float) -> Optional[str]:
+        window = getattr(ai_service_director, "latency", None)
+        p95_ms = window.settled_p95() if window is not None and limit > 0 else None
+        if p95_ms is None or p95_ms <= limit * 1000:
+            return None
+        return f"model too slow to act unapproved: p95 {p95_ms / 1000:.1f}s over the {limit:g}s limit"
+
+    def _set_advisory(self, reason: Optional[str]) -> None:
+        was, self._advisory = self._advisory, reason
+        if (was is None) == (reason is None):
+            return
+        logger.warning("AI Director approval-only", active=reason is not None, reason=reason)
+        event_bus.publish(
+            {"event": "AI_DIRECTOR_ADVISORY_ONLY", "payload": {"active": reason is not None, "reason": reason}}
+        )
+
+    def _record_cycle(self, decision: DirectorDecision, cycle_id: str, latency_ms: int,
+                      staleness: _Staleness, *, queue_ms: Optional[int], advisory: Optional[str]) -> None:
+        service_context.last_decision = {
             **decision.model_dump(mode="json"),
             "cycle_id": cycle_id,
             "latency_ms": latency_ms,
-            "stale": stale,
-            "current_context_version": current_version,
+            "stale": staleness.stale,
+            "current_context_version": staleness.current_version,
         }
-        service_context.last_decision = decision_payload
         self._last_cycle = {
             "cycle_id": cycle_id,
             "latency_ms": latency_ms,
             "context_version": decision.context_version,
-            "current_context_version": current_version,
-            "drift": drift,
-            "stale": stale,
+            "current_context_version": staleness.current_version,
+            "drift": staleness.drift,
+            "stale": staleness.stale,
+            "stale_reason": staleness.reason,
+            "queue_ms": queue_ms,
+            "advisory": advisory,
             "decision": decision.decision,
             "confidence": decision.confidence,
             "at": datetime.now(timezone.utc).isoformat(),
@@ -440,59 +601,34 @@ class AIDirectorRuntime:
         logger.info(
             "AI Director cycle",
             cycle_id=cycle_id, latency_ms=latency_ms, decision=decision.decision,
-            confidence=decision.confidence, stale=stale, drift=drift,
+            confidence=decision.confidence, stale=staleness.stale, drift=staleness.drift, queue_ms=queue_ms,
         )
 
-        phase_payload = None
-        if stale:
-            event_bus.publish(
-                {
-                    "event": "AI_DECISION_STALE",
-                    "payload": {
-                        "cycle_id": cycle_id,
-                        "context_version": decision.context_version,
-                        "current_context_version": current_version,
-                        "drift": drift,
-                        "max_drift": max_drift,
-                        "latency_ms": latency_ms,
-                    },
-                }
-            )
-        else:
-            phase_payload = self._reconcile_phase(decision, cycle_id)
-
-        event_bus.publish({"event": "AI_DECISION", "payload": decision_payload})
-        cycle_log.log_cycle(
-            cycle_id,
-            latency_ms=latency_ms,
-            context_version=decision.context_version,
-            current_version=current_version,
-            stale=stale,
-            mode=self._mode,
-            decision=decision.model_dump(mode="json"),
-            phase=phase_payload,
+    @staticmethod
+    def _publish_stale(decision: DirectorDecision, cycle_id: str, latency_ms: int, staleness: _Staleness) -> None:
+        event_bus.publish(
+            {
+                "event": "AI_DECISION_STALE",
+                "payload": {
+                    "cycle_id": cycle_id,
+                    "context_version": decision.context_version,
+                    "current_context_version": staleness.current_version,
+                    "drift": staleness.drift,
+                    "max_drift": staleness.max_drift,
+                    "latency_ms": latency_ms,
+                    "reason": staleness.reason,
+                },
+            }
         )
 
-        # Feed the autonomy components regardless of mode so their internal
-        # state stays in sync; only the resulting actions honor the mode gate.
+    def _feed_autonomy(self) -> None:
+        """Feed the autonomy components regardless of mode so their internal
+        state stays in sync; only the resulting actions honor the mode gate."""
         new_lines = self._drain_new_transcript()
         service_end_recognizer.observe_state(service_context.state)
         service_end_recognizer.observe_audio(service_context.speaking_roles)
         for line in new_lines:
             service_end_recognizer.observe_transcript(line)
-
-        self._expire()
-        await self._retry_held()
-
-        decision_actions: List[DirectorAction] = []
-        if not stale:
-            decision_actions = [
-                a for a in (_to_director_action(spec, decision) for spec in decision.actions) if a
-            ]
-        proposal = service_end_recognizer.evaluate()
-        end_actions = list(proposal.actions) if proposal else []
-        await self._route(decision_actions + end_actions, source="ai_director")
-        return decision
 
     def _reconcile_phase(self, decision: DirectorDecision, cycle_id: str) -> Optional[dict]:
         """The LLM proposes a service phase; the reconciler decides."""
@@ -532,33 +668,19 @@ class AIDirectorRuntime:
         """Submit externally-produced actions (e.g. /director/observe) through the mode gate."""
         return await self._route(actions, source=source)
 
-    async def _route(self, actions: List[DirectorAction], source: Optional[str] = None) -> dict:
-        """Queue proposals, then apply the operating-mode gate."""
+    async def _route(self, actions: List[DirectorAction], source: Optional[str] = None, *,
+                     advisory: Optional[str] = None, age_seconds: float = 0.0) -> dict:
+        """Queue proposals, then apply the operating-mode gate. ``advisory``
+        (a reason) makes these wait for approval even in ai_directed mode."""
         outcome: dict = {"accepted": False, "mode": self._mode, "proposals": [], "dropped": []}
         if not actions:
             return outcome
         if self._mode == "manual":
-            for action in actions:
-                song_follower_service.notify_rejected(action)
-                outcome["dropped"].append({**action.model_dump(mode="json"), "reason": "manual mode: observe only"})
+            outcome["dropped"] = self._observe_only(actions)
             return outcome
-
-        accepted: List[Proposal] = []
-        for action in actions:
-            action_source = normalize_source(source or action.parameters.get("source"))
-            submitted = self.queue.submit(action, action_source, cycle_id=self._last_cycle_id)
-            self._publish_dropped(submitted.expired, "expired")
-            self._publish_dropped(submitted.superseded, "superseded by a newer proposal")
-            if not submitted.accepted or submitted.proposal is None:
-                song_follower_service.notify_rejected(action)
-                payload = {**action.model_dump(mode="json"), "source": action_source, "reason": submitted.reason}
-                logger.info("AI proposal dropped", type=action.type.value, target=action.target, reason=submitted.reason)
-                cycle_log.log_action_outcome(self._last_cycle_id or "unknown", payload, "dropped", submitted.reason)
-                event_bus.publish({"event": "AI_PROPOSAL_DROPPED", "payload": payload})
-                outcome["dropped"].append(payload)
-                continue
-            accepted.append(submitted.proposal)
-
+        if advisory is None and self._mode == "ai_directed":
+            self._replace_advisory(actions)
+        accepted = self._submit(actions, source, age_seconds, outcome["dropped"])
         if not accepted:
             return outcome
         outcome["accepted"] = True
@@ -566,15 +688,8 @@ class AIDirectorRuntime:
         # Pre-stage camera shots on preview (never cuts) so the take is instant.
         await self._prestage(accepted)
 
-        if self._mode == "assisted":
-            for proposal in accepted:
-                cycle_log.log_action_outcome(
-                    proposal.cycle_id or "unknown", proposal.action.model_dump(mode="json"), "pending_approval",
-                )
-            event_bus.publish(
-                {"event": "AI_ACTIONS_PENDING_APPROVAL", "payload": [p.to_dict() for p in accepted]}
-            )
-            outcome["proposals"] = [p.to_dict() for p in accepted]
+        if self._mode == "assisted" or advisory:
+            outcome["proposals"] = self._await_approval(accepted, advisory)
             return outcome
 
         # ai_directed: execute immediately (still policy-gated per action).
@@ -582,6 +697,59 @@ class AIDirectorRuntime:
             await self._execute_proposal(proposal)
         outcome["proposals"] = [p.to_dict() for p in accepted]
         return outcome
+
+    @staticmethod
+    def _observe_only(actions: List[DirectorAction]) -> List[dict]:
+        for action in actions:
+            song_follower_service.notify_rejected(action)
+        return [{**action.model_dump(mode="json"), "reason": "manual mode: observe only"} for action in actions]
+
+    def _submit(self, actions: List[DirectorAction], source: Optional[str], age_seconds: float,
+                dropped: List[dict]) -> List[Proposal]:
+        """Queue each action; the ones the queue turns away are added to ``dropped``."""
+        accepted: List[Proposal] = []
+        for action in actions:
+            action_source = normalize_source(source or action.parameters.get("source"))
+            submitted = self.queue.submit(action, action_source, cycle_id=self._last_cycle_id,
+                                          age_seconds=age_seconds)
+            self._publish_dropped(submitted.expired, "expired")
+            self._publish_dropped(submitted.superseded, "superseded by a newer proposal")
+            if submitted.accepted and submitted.proposal is not None:
+                accepted.append(submitted.proposal)
+                continue
+            song_follower_service.notify_rejected(action)
+            payload = {**action.model_dump(mode="json"), "source": action_source, "reason": submitted.reason}
+            logger.info("AI proposal dropped", type=action.type.value, target=action.target, reason=submitted.reason)
+            cycle_log.log_action_outcome(self._last_cycle_id or "unknown", payload, "dropped", submitted.reason)
+            event_bus.publish({"event": "AI_PROPOSAL_DROPPED", "payload": payload})
+            dropped.append(payload)
+        return accepted
+
+    def _replace_advisory(self, actions: List[DirectorAction]) -> None:
+        """A decision made in time takes the place of the same action left
+        waiting for approval by a slow one; otherwise it would be turned
+        away as a duplicate until that one expired."""
+        self._advisory_ids &= {proposal.id for proposal in self.queue.pending()}
+        if not self._advisory_ids:
+            return
+        wanted = {effect_key(action) for action in actions}
+        replaced = self.queue.remove_where(lambda p: p.id in self._advisory_ids and p.effect_key() in wanted)
+        self._advisory_ids -= {proposal.id for proposal in replaced}
+        self._publish_dropped(replaced, "replaced by a decision made in time")
+
+    def _await_approval(self, accepted: List[Proposal], advisory: Optional[str]) -> List[dict]:
+        """Leave the proposals queued for the operator and announce them."""
+        extra = {"advisory": advisory} if advisory else {}
+        if advisory:
+            self._advisory_ids.update(proposal.id for proposal in accepted)
+        for proposal in accepted:
+            cycle_log.log_action_outcome(
+                proposal.cycle_id or "unknown", proposal.action.model_dump(mode="json"), "pending_approval",
+                advisory,
+            )
+        payload = [{**p.to_dict(), **extra} for p in accepted]
+        event_bus.publish({"event": "AI_ACTIONS_PENDING_APPROVAL", "payload": payload})
+        return payload
 
     async def _retry_held(self) -> None:
         """Held (paced-out) proposals are retried each tick until they run or expire."""
@@ -626,7 +794,18 @@ class AIDirectorRuntime:
         song_follower_service.notify_rejected(action)
 
     async def _execute_proposal(self, proposal: Proposal) -> Optional[ActionResult]:
-        """ai_directed path: ledger + fusion + adaptive gates, then the paced, policy-gated engine."""
+        """ai_directed path, once per proposal: a second caller arriving
+        while it runs (an overlapping tick, an approval) does nothing."""
+        if proposal.id in self._executing:
+            return None
+        self._executing.add(proposal.id)
+        try:
+            return await self._execute_claimed(proposal)
+        finally:
+            self._executing.discard(proposal.id)
+
+    async def _execute_claimed(self, proposal: Proposal) -> Optional[ActionResult]:
+        """Ledger + fusion + adaptive gates, then the paced, policy-gated engine."""
         action = proposal.action
         cycle_id = proposal.cycle_id or self._last_cycle_id or "unknown"
 
@@ -691,8 +870,14 @@ class AIDirectorRuntime:
     async def approve_pending(self, ref: Union[int, str]) -> dict:
         """Execute one pending (assisted-mode) action by id (or legacy index)."""
         proposal = self._resolve(ref)
-        self.queue.pop(proposal.id)
         action = proposal.action
+        if proposal.id in self._executing:
+            return {
+                **ActionResult(action=action, approved=False, executed=False, detail="already being executed")
+                .model_dump(mode="json"),
+                "id": proposal.id,
+            }
+        self.queue.pop(proposal.id)
         cycle_id = proposal.cycle_id or self._last_cycle_id or "unknown"
         if song_follower_service.is_stale(action):
             # The live slide moved since this was proposed; advancing now would skip a slide.

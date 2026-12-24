@@ -198,17 +198,43 @@ def _ollama() -> dict:
     return _component("ok", f"configured ({info.get('source') or 'static'})")
 
 
+# Fixed wording only: /health/ is served without a login, so no model tag,
+# address or error text goes into this row.
+_MODEL_PROBLEM = {
+    "checking": "model warming up",
+    "warming": "model warming up",
+    "missing": "configured model is not installed on the Ollama server",
+    "unsuitable": "configured model does not generate text",
+    "unreachable": "Ollama not answering",
+    "failed": "model warm-up failed",
+}
+
+
+def _director_problem(runtime: Any) -> str:
+    from app.agents.director_model import director_model_state
+    from app.agents.llm import director_backoff
+
+    problem = _MODEL_PROBLEM.get(director_model_state.state, "")
+    if not problem and director_backoff.degraded:
+        problem = "inference failing; retrying with backoff"
+    if not problem and getattr(runtime, "advisory_only", False):
+        problem = "approval-only: model too slow to act unapproved"
+    return problem
+
+
 def _ai_director() -> dict:
     from app.director.ai_director_runtime import ai_director_runtime
 
     if not settings.enable_ai_director:
         return _component("off", "disabled")
     running = bool(getattr(ai_director_runtime, "_task", None)) or bool(getattr(ai_director_runtime, "running", False))
-    degraded = bool(getattr(ai_director_runtime, "degraded", False))
     mode = getattr(ai_director_runtime, "mode", "unknown")
     if not running:
         return _component("down", "runtime not running", mode=mode)
-    return _component("degraded" if degraded else "ok", f"mode {mode}", mode=mode)
+    problem = _director_problem(ai_director_runtime)
+    degraded = bool(problem) or bool(getattr(ai_director_runtime, "degraded", False))
+    detail = f"mode {mode}: {problem}" if problem else f"mode {mode}"
+    return _component("degraded" if degraded else "ok", detail, mode=mode)
 
 
 def _slide_verification() -> dict:
@@ -299,8 +325,37 @@ def _database() -> dict:
     return result
 
 
+def _memory() -> dict:
+    """Production memory from the gate's cached state: no query is run for a
+    readiness poll. The server's address and error text stay out of the row."""
+    from app.memory.capability import memory_capability
+
+    status = memory_capability.status()
+    state = status["state"]
+    if state == "ready" and not status["paused"]:
+        return _component("ok", "history and similarity search available", state=state)
+    if status["paused"]:
+        open_now = [name for name in ("store", "search") if status[f"can_{name}"]]
+        rest = f"; {' and '.join(open_now)} still works" if open_now else ""
+        return _component("degraded", f"memory queries are failing and paused{rest}", state=state)
+    if state == "unknown":
+        return _component("degraded", "not checked yet", state=state)
+    what = "history is recorded; similarity search is off" if status["can_store"] else "nothing is recorded"
+    reason = _MEMORY_REASON.get(status["blocker"] or state, "the memory migration has not been applied")
+    return _component("degraded", f"{what}: {reason}", state=state, blocker=status["blocker"])
+
+
+_MEMORY_REASON = {
+    "unavailable": "the database cannot be reached",
+    "pgvector_not_installed": "pgvector is not installed on the database server",
+    "pgvector_no_privilege": "the database user may not create the pgvector extension",
+    "pgvector_too_old": "pgvector is older than 0.8.0",
+}
+
+
 PROBES: Dict[str, Callable[[], dict]] = {
     "database": _database,
+    "memory": _memory,
     "atem": _atem,
     "livestream": _livestream,
     "cameras": _cameras,

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 
 from app.dependencies import get_memory_manager
 
@@ -16,14 +16,20 @@ def retrieval_status(memory_manager=Depends(get_memory_manager)):
 
 
 class RecordObservationRequest(BaseModel):
-    category: str
-    text: str
-    source: str = "manual"
+    # The limits are the columns' own: a value the database would refuse is
+    # refused here, as the caller's error and not as a database failure.
+    category: str = Field(max_length=50)
+    text: str = Field(max_length=20000)
+    source: str = Field(default="manual", max_length=100)
 
 
 @router.post("/observations")
 def record_observation(request: RecordObservationRequest, memory_manager=Depends(get_memory_manager)):
-    return memory_manager.record_observation(request.category, request.text, request.source)
+    stored = memory_manager.record_observation(request.category, request.text, request.source)
+    if stored is None:
+        # Never answer 200 for something that was not written.
+        raise HTTPException(status_code=503, detail="observation not stored: production memory is unavailable")
+    return stored
 
 
 @router.get("/search")

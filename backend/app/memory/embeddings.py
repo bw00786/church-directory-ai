@@ -25,6 +25,8 @@ rows cannot appear in results. Re-embed legacy text with the migration CLI.
 from __future__ import annotations
 
 import re
+import threading
+import time
 import zlib
 from dataclasses import dataclass
 
@@ -37,6 +39,10 @@ logger = get_logger(__name__)
 
 _HASH_DIM = 256
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+# After a failed load of the local model, how long before it is tried again.
+# Loading takes tens of seconds and a missing package fails the same way
+# every time, so it is not retried on each call.
+MODEL_RETRY_SECONDS = 300.0
 
 
 def _tokenize(text: str) -> list[str]:
@@ -103,17 +109,49 @@ class _NomicTextEmbedder:
     """
 
     _model = None  # shared across instances: the (large) model loads once per process
+    _load_lock = threading.Lock()
+    _failed_at: float | None = None
+
+    @classmethod
+    def loaded(cls) -> bool:
+        return cls._model is not None
+
+    @classmethod
+    def load_state(cls) -> str:
+        if cls._model is not None:
+            return "loaded"
+        if cls._load_lock.locked():
+            return "loading"
+        return "failed" if cls._failed_at is not None else "not_loaded"
 
     def _get_model(self):
-        if _NomicTextEmbedder._model is None:
+        cls = _NomicTextEmbedder
+        if cls._model is not None:
+            return cls._model
+        # One load at a time: two concurrent loads would hold the model twice.
+        with cls._load_lock:
+            if cls._model is None:
+                cls._model = self._load()
+        return cls._model
+
+    @staticmethod
+    def _load():
+        cls = _NomicTextEmbedder
+        if cls._failed_at is not None and time.monotonic() - cls._failed_at < MODEL_RETRY_SECONDS:
+            raise RuntimeError("local embedding model unavailable; the last load failed")
+        try:
             from sentence_transformers import SentenceTransformer
 
-            _NomicTextEmbedder._model = SentenceTransformer(
+            model = SentenceTransformer(
                 settings.nomic_model_name,
                 trust_remote_code=True,
                 revision=settings.nomic_model_revision or None,
             )
-        return _NomicTextEmbedder._model
+        except Exception:
+            cls._failed_at = time.monotonic()
+            raise
+        cls._failed_at = None
+        return model
 
     def embed(self, text: str, input_type: str = "document") -> np.ndarray:
         """input_type: nomic-embed-text-v1.5 requires a task-instruction
@@ -137,6 +175,30 @@ class TextEmbedder:
         self._voyage = _VoyageTextEmbedder()
         self._nomic = _NomicTextEmbedder()
         self._hashed = _HashedTextEmbedder()
+        self._warned: set = set()
+        self.last_space: str | None = None
+
+    def ready_without_loading(self) -> bool:
+        """Can a query be embedded now without first loading the local model?
+        The director's cycle asks this instead of paying for a cold load."""
+        provider = settings.embedding_provider
+        if provider == "nomic" or (provider == "auto" and not settings.voyage_api_key):
+            return _NomicTextEmbedder.loaded()
+        return True
+
+    def warm(self) -> str:
+        """Embed one short text so the first real call is not the slow one.
+        Meant to run off the event loop before a service. Returns the
+        embedding space that answered."""
+        return self.embed_with_metadata("warm-up", input_type="query").space
+
+    def status(self) -> dict:
+        return {
+            "provider": settings.embedding_provider,
+            "space": self.last_space,
+            "local_model": _NomicTextEmbedder.load_state(),
+            "ready_without_loading": self.ready_without_loading(),
+        }
 
     def embed(self, text: str, input_type: str = "document") -> np.ndarray:
         return self.embed_with_metadata(text, input_type).vector
@@ -152,20 +214,30 @@ class TextEmbedder:
         for embedder, space in tiers[provider]:
             vector = self._embed_or_none(embedder, text, input_type)
             if vector is not None:
-                return EmbeddedText(vector, f"{space}:{vector.size}")
+                return self._embedded(vector, f"{space}:{vector.size}")
         vector = self._hashed.embed(text, input_type=input_type)
-        return EmbeddedText(vector, "hashed:crc32-logtf-v1:256")
+        return self._embedded(vector, "hashed:crc32-logtf-v1:256")
 
-    @staticmethod
-    def _embed_or_none(embedder, text: str, input_type: str) -> np.ndarray | None:
+    def _embedded(self, vector: np.ndarray, space: str) -> EmbeddedText:
+        self.last_space = space
+        return EmbeddedText(vector, space)
+
+    def _embed_or_none(self, embedder, text: str, input_type: str) -> np.ndarray | None:
+        name = type(embedder).__name__
         try:
             vector = np.asarray(embedder.embed(text, input_type=input_type), dtype=float)
             if vector.ndim != 1 or not vector.size or not np.isfinite(vector).all():
                 raise ValueError("Invalid embedding response")
-            return vector
-        except Exception:
-            logger.warning("%s embedding failed; falling back", type(embedder).__name__, exc_info=True)
+        except Exception as error:
+            # Once per kind of failure, not on every call: this runs for each
+            # observation written and each director cycle.
+            key = (name, type(error).__name__)
+            if key not in self._warned:
+                self._warned.add(key)
+                logger.warning("%s embedding failed; falling back", name, exc_info=True)
             return None
+        self._warned = {key for key in self._warned if key[0] != name}
+        return vector
 
 
 text_embedder = TextEmbedder()

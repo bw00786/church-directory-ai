@@ -29,6 +29,9 @@ _engine = create_engine(
     pool_size=settings.postgres_pool_size,
     max_overflow=settings.postgres_max_overflow,
     pool_pre_ping=True,
+    # An unreachable host must fail in seconds, not at the OS's TCP timeout:
+    # callers on the director's path wait for this.
+    connect_args={"connect_timeout": settings.postgres_connect_timeout_seconds},
 )
 
 SessionLocal = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)

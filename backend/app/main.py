@@ -6,7 +6,7 @@ import inspect
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Sequence, Tuple, Union
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
@@ -105,6 +105,10 @@ _START_CORE: Tuple[Step, ...] = (
     # Keep the AI's ServiceContext current from hard signals (ATEM, EasyWorship,
     # VAD, cue engine) before the decision loop starts reading it.
     ("app.director.context_sync:context_sync.start", "Failed to start context sync"),
+    # Check the director's model tag and load it, in the background and with
+    # a time limit of its own, before the decision loop's first cycle: a cold
+    # load inside a cycle's deadline is otherwise reported as a failure.
+    ("app.agents.director_model:director_model_state.start", "Failed to start AI Director model warm-up"),
     ("app.director.ai_director_runtime:ai_director_runtime.start", "Failed to start AI Director runtime"),
 )
 
@@ -118,6 +122,9 @@ _START_SERVICES: Tuple[Step, ...] = (
     ("app.identity.audio_capture:audio_capture_service.start", "Failed to start audio capture service"),
     # Record director cue activity into production memory.
     ("app.memory.event_recorder:memory_event_recorder.start", "Failed to start memory event recorder"),
+    # Load the text embedder now, off the loop, so the director's first
+    # cycle does not wait for it.
+    ("app.memory.warmup:memory_warmup.start", "Failed to start embedding warm-up"),
     # The scheduled auto-start loop for the service director.
     ("app.director.scheduler:service_scheduler.start", "Failed to start service scheduler"),
     # EasyWorship slide control (mock, native remote protocol, HTTP agent, or
@@ -163,6 +170,8 @@ _STOP_SERVICES: Tuple[Step, ...] = (
     ("app.director.context_sync:context_sync.stop", "Failed to stop context sync"),
     ("app.identity.audio_capture:audio_capture_service.stop", "Failed to stop audio capture service"),
     ("app.memory.event_recorder:memory_event_recorder.stop", "Failed to stop memory event recorder"),
+    ("app.memory.warmup:memory_warmup.stop", "Failed to stop embedding warm-up"),
+    ("app.agents.director_model:director_model_state.stop", "Failed to stop AI Director model warm-up"),
     ("app.director.scheduler:service_scheduler.stop", "Failed to stop service scheduler"),
     ("app.easyworship.service:easyworship_service.stop", "Failed to stop EasyWorship service"),
     ("app.agents.ollama_discovery:ollama_locator.stop", "Failed to stop Ollama discovery"),
@@ -230,17 +239,46 @@ def _log_configuration() -> None:
 async def _migrate_database() -> None:
     """Additive schema migrations, best effort. The app keeps running without
     Postgres (memory/history degrade); /health/ready reports it."""
-    if not settings.database_migrate_on_startup:
-        return
-    try:
-        from app.database.cli import migrate as migrate_schema
+    if settings.database_migrate_on_startup:
+        await _run_migration()
+    await _read_memory_capability()
 
+
+async def _run_migration() -> None:
+    from app.database.cli import _reason
+    from app.database.cli import migrate as migrate_schema
+    from app.database.migrations import MigrationBlocked
+
+    try:
         version = await asyncio.wait_for(
             asyncio.to_thread(migrate_schema), timeout=settings.database_startup_timeout_seconds
         )
         logger.info("database schema ready", version=version)
+    except MigrationBlocked as blocked:
+        # History is recorded; similarity search stays off until the server changes.
+        logger.warning(
+            "memory search unavailable: the vector migration is blocked",
+            blocker=blocked.blocker, detail=str(blocked),
+        )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("database unavailable or migration failed; continuing without persistence", error=str(exc))
+        logger.warning("database unavailable or migration failed; continuing without persistence", error=_reason(exc))
+
+
+async def _read_memory_capability() -> None:
+    """Whatever the migration did, read what the database offers (catalog
+    queries only) so memory is gated from the first call."""
+    from app.memory.capability import memory_capability
+
+    try:
+        state = await asyncio.wait_for(
+            asyncio.to_thread(memory_capability.refresh), timeout=settings.database_startup_timeout_seconds
+        )
+        logger.info("production memory capability", state=state, **{
+            key: value for key, value in memory_capability.status().items()
+            if key in ("blocker", "can_store", "can_search")
+        })
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("could not read the memory capability", error=type(exc).__name__)
 
 
 def _register_cameras() -> None:
@@ -358,12 +396,35 @@ async def health_ready():
     }
 
 
+# /health/ is served without a key. A caller who could not read a protected
+# path gets the verdict of the Ollama check and nothing that places the
+# server (address, discovery, model tag), and cannot make the model run more
+# often than this.
+_ANONYMOUS_OLLAMA_CHECK_SECONDS = 30.0
+_ANONYMOUS_OLLAMA_SHOWN = ("ok", "provider", "capabilities", "reply", "error")
+_anonymous_ollama: dict = {"at": None, "result": None}
+_anonymous_ollama_lock = asyncio.Lock()
+
+
+async def _anonymous_ollama_check(check: Callable[[], Any]) -> dict:
+    async with _anonymous_ollama_lock:
+        at, now = _anonymous_ollama["at"], asyncio.get_running_loop().time()
+        if at is None or now - at >= _ANONYMOUS_OLLAMA_CHECK_SECONDS:
+            result = await check()
+            shown = {key: result[key] for key in _ANONYMOUS_OLLAMA_SHOWN if key in result}
+            _anonymous_ollama.update(at=now, result=shown)
+        return _anonymous_ollama["result"]
+
+
 @app.get("/health/ollama")
-async def health_ollama():
+async def health_ollama(request: Request):
     """On-demand check of the local model and inference, not just configuration."""
     from app.agents.llm import check_ollama_connection
+    from app.security.auth import may_read_protected
 
-    return await check_ollama_connection()
+    if may_read_protected(request.scope):
+        return await check_ollama_connection()
+    return await _anonymous_ollama_check(check_ollama_connection)
 
 
 # Root endpoint
