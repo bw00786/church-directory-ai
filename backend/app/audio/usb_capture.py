@@ -49,6 +49,7 @@ import asyncio
 import contextlib
 import math
 import queue
+import sys
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
@@ -198,6 +199,26 @@ def _resample_to_16k(x: np.ndarray, sr: int, target: int = TARGET_RATE) -> np.nd
 # --------------------------------------------------------------------------
 
 
+def _other_streams_open() -> bool:
+    """True while another part of this process holds a PortAudio stream
+    (identity capture, or a prompt playing in the operator's headset)."""
+    identity = sys.modules.get("app.identity.audio_capture")
+    capture = getattr(identity, "audio_capture_service", None)
+    if capture is not None and capture.running:
+        return True
+    # Read, not created: asking for the voice service would start one.
+    voice = getattr(sys.modules.get("app.voice.service"), "_service", None)
+    return getattr(getattr(voice, "playback", None), "stream", None) is not None
+
+
+def _reinitialise_portaudio() -> None:
+    for step in ("_terminate", "_initialize"):
+        refresh = getattr(sd, step, None)
+        if callable(refresh):
+            with contextlib.suppress(Exception):
+                refresh()
+
+
 class UsbMultichannelCapture:
     """Captures configured role channels from the MGX16 USB MAIN device."""
 
@@ -218,6 +239,7 @@ class UsbMultichannelCapture:
         self._stream = None
         self._queue: "queue.Queue[Tuple[np.ndarray, float]]" = queue.Queue(maxsize=64)
         self._drain_thread: Optional[threading.Thread] = None
+        self._relist_refused = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._running = False
         self._sample_rate: Optional[int] = None
@@ -270,17 +292,36 @@ class UsbMultichannelCapture:
     async def restart(self) -> bool:
         """Close the stream and open the configured device again.
 
-        PortAudio lists devices once, when it starts; it is restarted here so
-        that a desk plugged back in can be found. Raises UsbCaptureError like
-        :meth:`start` when the device is not there.
+        A plain reopen is tried first. PortAudio lists devices once, when it
+        starts, so a desk that was absent then is only found after the list
+        is read again; that closes every PortAudio stream in the process and
+        is done only when the plain reopen failed and nothing else has a
+        stream open. Raises UsbCaptureError like :meth:`start` when the
+        device is not there.
         """
         await self.stop()
-        for step in ("_terminate", "_initialize"):
-            refresh = getattr(sd, step, None)
-            if callable(refresh):
-                with contextlib.suppress(Exception):
-                    refresh()
+        try:
+            return await self.start()
+        except UsbCaptureError:
+            if not await self._relist_devices():
+                raise
         return await self.start()
+
+    async def _relist_devices(self) -> bool:
+        """Have PortAudio read its device list again. False when that was
+        not done because another stream in this process would be closed."""
+        if _other_streams_open():
+            if not self._relist_refused:
+                self._relist_refused = True
+                logger.warning(
+                    "MGX USB device not listed; the audio device list is not re-read "
+                    "while identity capture or headset playback is running"
+                )
+            return False
+        self._relist_refused = False
+        # Off the event loop: enumerating devices can take seconds.
+        await asyncio.to_thread(_reinitialise_portaudio)
+        return True
 
     # -- lifecycle ------------------------------------------------------------
     async def start(self) -> bool:

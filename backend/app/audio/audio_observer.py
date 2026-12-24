@@ -85,6 +85,7 @@ class AudioObserver:
         self._usb_retry_at = 0.0
         self._usb_retry_delay = USB_RECOVER_INITIAL_SECONDS
         self._usb_reopen_attempts = 0
+        self._observing_failed = False
 
     async def start(self) -> None:
         if self._running:
@@ -176,16 +177,33 @@ class AudioObserver:
         from app.mixer.service import mixer_service
 
         while self._running:
-            await self._recover_usb()
-            usb_healthy = self._usb_healthy_fn()
-            for role_channel in configured_role_channels():
-                channel = role_channel.channel
-                on_usb = usb_healthy is not None and usb_healthy(channel)
-                self._arbitrate(channel, "usb" if on_usb else "meter")
-                if not on_usb:
-                    self._observe_meter(channel, role_channel.role, mixer_service.channel_level(channel))
-
+            try:
+                await self._observe_once(mixer_service)
+                self._observing_failed = False
+            except Exception as e:  # noqa: BLE001 - the loop must outlive one bad pass
+                self._observation_failed(e)
             await asyncio.sleep(self.poll_seconds)
+
+    async def _observe_once(self, mixer) -> None:
+        await self._recover_usb()
+        usb_healthy = self._usb_healthy_fn()
+        for role_channel in configured_role_channels():
+            channel = role_channel.channel
+            on_usb = usb_healthy is not None and usb_healthy(channel)
+            self._arbitrate(channel, "usb" if on_usb else "meter")
+            if not on_usb:
+                self._observe_meter(channel, role_channel.role, mixer.channel_level(channel))
+
+    def _observation_failed(self, error: Exception) -> None:
+        """A pass that raised observed nothing: every role channel is unknown
+        until a pass succeeds, so the last speech state is not left standing
+        as if it were still being heard."""
+        if not self._observing_failed:
+            self._observing_failed = True
+            logger.error("Audio observation failed; speech state unknown", error=type(error).__name__)
+        with contextlib.suppress(Exception):
+            for role_channel in configured_role_channels():
+                self._record_unavailable(role_channel.channel, role_channel.role, source="observer")
 
     def _observe_meter(self, channel: int, role: str, level: Optional[float]) -> None:
         """One meter reading for a channel on the fallback path. ``level`` is

@@ -33,11 +33,13 @@ Code: [visca.py](../backend/app/cameras/visca.py),
   answered a pan/tilt position inquiry. The inquiry reads; it does not move
   the camera. Connecting no longer sends a stop command.
 - **Replies are matched to commands.** Late completions from an earlier
-  command, replies for another socket and malformed packets are discarded and
-  counted, not taken as the answer to the current command.
+  command (including one whose ACK never arrived), replies for another
+  socket, a "cancelled" or "no socket" error about an earlier command, and
+  malformed packets are discarded and counted, not taken as the answer to the
+  current command.
 - **Command outcomes.** `completed`, `accepted` (acknowledged; completion not
-  seen), `uncertain` (acknowledged, then the link was lost), `refused`,
-  `no_ack`, `not_sent`.
+  seen), `uncertain` (sent, then the link was lost or the camera reported an
+  error after its ACK), `refused`, `no_ack`, `not_sent`.
 - **HTTP-CGI fallback only when nothing was acknowledged.** After an ACK the
   camera has the command, so a preset recall is not repeated over HTTP.
 - **Stop is always attempted.** A stop is sent ahead of a command that is
@@ -72,8 +74,10 @@ Code: [service.py](../backend/app/atem/service.py),
 - **The bridge answering is not the switcher being connected.** The session
   is one of `connected`, `hardware_disconnected` (the bridge answers; it has
   no session with the switcher), `bridge_unreachable`, `disconnected`, `mock`.
-- **`/connect` returning OK is checked against `/status`.** If the bridge
-  accepts the connect but reports no session, the service is not connected.
+- **`/connect` returning OK is checked against `/status`** before anything
+  is told the switcher is connected. If the bridge accepts the connect but
+  reports no session, the service is not connected, no connection event is
+  published, and what the bridge reported is not kept as state.
 - **No remembered state served as current.** When the session is lost the
   bridge may still report the last program and preview. No change events are
   published from them, tally is cleared, the state is marked `stale`, and
@@ -83,7 +87,8 @@ Code: [service.py](../backend/app/atem/service.py),
   exact. Without it, a device with the maker's MAC prefix is used only when
   it is the only one on the configured subnets, and is reported as low
   confidence. Two or more is `ambiguous`: none is chosen. Only addresses on
-  `ATEM_RESOLVE_SUBNETS` are considered.
+  `ATEM_RESOLVE_SUBNETS` are considered. MAC addresses are compared in one
+  form, so `7c:2e:d:0:0:2` (as macOS prints it) matches `7C-2E-0D-00-00-02`.
 - **The simulated switcher is labelled.** `/atem/status` carries `mock`, and
   the panel shows `MOCK (SIMULATED)` instead of `CONNECTED`. Switching from
   the simulation to the real bridge resets state, so the difference between
@@ -121,7 +126,11 @@ Code: [mixer/service.py](../backend/app/mixer/service.py),
 - **Service end goes blind, not quiet.** With no audio for any role, the
   silence-based end of service is not proposed.
 - **AI cuts are held** when the on-air role's audio is unavailable, with the
-  reason "speech boundary unknown". This is a change in behaviour.
+  reason "speech boundary unknown". This is a change in behaviour, and the
+  hold lasts as long as the audio is missing (see Known limits).
+- **A failed observation pass is "unknown" too.** If reading the audio state
+  raises, every role channel is marked unavailable until a pass succeeds, and
+  the observer keeps running.
 - **Meter feed reconnect** backs off from 2 s to 30 s with jitter; one warning
   and one `MIXER_CONNECTION_FAILED` per outage. Malformed frames are skipped
   and counted.
@@ -129,6 +138,10 @@ Code: [mixer/service.py](../backend/app/mixer/service.py),
   set), must be an input, and must carry the mapped channels. The system
   default microphone is never opened as a stand-in. A stalled stream is
   reopened with a 5 s to 60 s backoff. No driver is installed or changed.
+  If the desk is not in the audio device list (it was absent when the app
+  started), the list is read again, off the event loop. Reading it closes
+  every audio stream the app has open, so it is not done while
+  speaker-identity capture is running or a prompt is playing in the headset.
 - **Speaker-identity capture** does not start unless `AUDIO_CAPTURE_DEVICE`
   names a device.
 
@@ -151,9 +164,20 @@ The native remote-control protocol, mDNS discovery and pairing are kept.
 | Configured | What happens |
 | --- | --- |
 | Host and port | Connects there. mDNS is not needed and not consulted. |
-| Host, port and server name | Connects there. If that address stops answering and a server with that name is advertised somewhere else, follows it and says the pinned address is stale. The configuration is not rewritten. |
-| Host only | The port is taken from the advertisement of that same machine (matched by address or host name). Another machine is never substituted. |
+| Host, port and server name | Connects there, as above. If that address stops answering and a server with that name is advertised by another machine, this is reported (`named_server_elsewhere`) and logged once. It is not followed: correct the host, or pin by host name. |
+| Host only | The port is taken from the advertisement of that same machine (matched by any of its addresses or its host name). Another machine is never substituted. |
 | Nothing | The advertised server is used. If it stops answering it is looked up again. |
+
+A pinned host is never replaced. The one thing mDNS may change for a fully
+pinned endpoint is the port, and only when the pinned port has stopped
+answering and the pinned machine itself advertises another one (EasyWorship
+can take a new port when it restarts). `endpoint_source` is then
+`pinned_host`; the configuration is not rewritten. A service name is not
+proof of identity, since any device on the LAN can advertise one, so it is
+never used to move to another address.
+
+To survive a DHCP change, pin `EASYWORSHIP_REMOTE_HOST` to the PC's host
+name instead of its address, or reserve its address in the router.
 
 Several advertised servers and nothing to choose between them is
 `ambiguous`: no connection is made. Set `EASYWORSHIP_REMOTE_SERVER_NAME`. The
@@ -164,7 +188,11 @@ name together.
 
 - A pairing request can raise a prompt on the EasyWorship machine, so repeats
   back off (10 s, doubling to 2 minutes) and a dropped command no longer
-  sends one.
+  sends one. The wait is kept across reconnects: a server that hangs up on an
+  unpaired client is not asked afresh each time the link comes back.
+- The link uses TCP keepalive, so a peer that vanished without closing the
+  connection (cable pulled, PC asleep) is noticed by the operating system
+  instead of staying "paired" indefinitely.
 - Reconnect pacing resets only when a session has paired, so a server that
   accepts the connection and hangs up is retried less and less often.
 - Each kind of trouble is logged once per outage.
@@ -201,21 +229,24 @@ Every command has an outcome, in `last_result` of `GET /easyworship/status`:
 `GET /easyworship/status` adds `connection`: the stage reached (`paired`,
 `not_paired`, `service_unreachable`, `not_found`, `ambiguous`, `connecting`),
 the address in use and where it came from, what was pinned, the mDNS result
-and the servers seen, whether the service answers, the pairing state, the
-last error, and retry counts.
+and the servers seen, whether a server with the configured name is advertised
+somewhere other than the pinned host, whether the service answers, the
+pairing state, the last error, and retry counts.
 
 ### Settings
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `EASYWORSHIP_REMOTE_HOST` + `EASYWORSHIP_REMOTE_PORT` | empty | Pin both to work without mDNS. |
-| `EASYWORSHIP_REMOTE_SERVER_NAME` | empty | The server's mDNS name. Chooses among several, and lets a pinned address be followed after a DHCP change. |
+| `EASYWORSHIP_REMOTE_SERVER_NAME` | empty | The server's mDNS name. Chooses among several advertised servers when no host is pinned. With a pinned host it is used only to report that the named server is now advertised elsewhere. |
 | `EASYWORSHIP_REPEAT_GUARD_SECONDS` | `5.0` | How long an unconfirmed next/previous blocks the same move. `0` turns the hold off. |
 
 ## Readiness
 
 `/health/ready` is readable without a key, so its rows carry conditions only:
-no addresses, host names, MAC addresses or error text from a device.
+no LAN addresses, device host names, MAC addresses or error text from a
+device. The `livestream` row can name the streaming service and its public
+server, as before.
 
 | Row | New detail when down or degraded |
 | --- | --- |
@@ -223,6 +254,7 @@ no addresses, host names, MAC addresses or error text from a device.
 | `easyworship` | `service answering; this device is not paired` / `EasyWorship remote service not answering` / `no EasyWorship server found` / `several EasyWorship servers advertised; none chosen` |
 | `mixer` | `meter feed connected; no meters received yet` |
 | `cameras` | unchanged wording; each camera's `host` is no longer in the row |
+| `database`, `ollama` | unchanged wording; the `host` and `base_url` fields are no longer in the rows |
 
 A probe that fails shows the kind of error (`probe failed: OSError`), not its
 text.
@@ -249,7 +281,11 @@ Check these before deploying. Each is a deliberate change.
 6. **Clients of the EasyWorship REST actions** can now get 503 or 409 where
    they got 502. All three still mean "not done".
 7. **AI cuts** are held while the on-air role has no audio.
-8. No database, file format or bridge change. The new keys are ignored by
+8. **A pinned EasyWorship address with a server name** is no longer followed
+   to another machine. If the PC's address can change, pin its host name.
+9. **Readers of `/health/ready`** no longer find `host` in the `database`
+   row or `base_url` in the `ollama` row.
+10. No database, file format or bridge change. The new keys are ignored by
    older versions.
 
 ## Risk and rollback
@@ -298,6 +334,8 @@ Record the result of each line.
 | E3 | Next, previous, item select, slide jump | each shows `confirmed`; the screen matches |
 | E4 | Close EasyWorship mid-service-plan, press Next, reopen | the press fails as `not sent`; nothing advances when EasyWorship returns; position is read again |
 | E5 | After reconnect | `remote_state` shows the live item and slide (EasyWorship reported its position) |
+| E6 | Pull the network cable of the EasyWorship PC for two minutes, without closing EasyWorship | the stage leaves `paired` within about a minute; a press in that time is `not sent` or `uncertain`, never `confirmed` |
+| E7 | Restart EasyWorship with host and port pinned | it reconnects; if EasyWorship came back on another port, `endpoint_source` is `pinned_host` |
 
 ## Known limits
 
@@ -315,6 +353,23 @@ Record the result of each line.
   reconnect until EasyWorship reports them again.
 - **A keystroke or agent driver cannot tell "not sent" from "uncertain"**; a
   failure there is reported as `failed`.
+- **AI cuts stay held for as long as the on-air role has no audio.** There
+  is no time limit: letting the hold lapse would treat "cannot hear" as
+  "quiet". Operator cuts, operator-approved actions and urgent actions are
+  not held. If the meter feed is expected to be down for a service, the AV
+  operator should decide whether to run without AI cuts or to set
+  `AI_CUT_SPEECH_BOUNDARY_SECONDS=0`.
+- **The repeat guard is released by time as well as by a position report.**
+  After `EASYWORSHIP_REPEAT_GUARD_SECONDS` a repeated next or previous is
+  sent even if the first is still unconfirmed, so the operator is never
+  locked out. Look at the screen before pressing again.
+- **A dead EasyWorship link is noticed by keepalive, not instantly.** Until
+  the operating system reports it (typically within a minute), the stage can
+  still read `paired`; a command sent in that window ends as `uncertain`.
+- **The audio device list is not re-read under another stream.** With
+  speaker-identity capture running, a desk that was absent at startup is not
+  found until that capture stops or the app restarts. A desk that was present
+  at startup and is plugged back in is reopened without re-reading.
 - **The ATEM bridge's own code is not changed.** What it reports about its
   SDK version or last error is shown when it reports it, and not otherwise.
 

@@ -19,6 +19,7 @@ import pytest
 from _visca_fakes import (
     ACK,
     COMPLETION,
+    ERROR_CANCELLED,
     FakeCamera,
     make_client,
     make_driver,
@@ -294,6 +295,104 @@ async def test_p03_completion_that_never_comes_is_accepted_and_counted():
     assert client.health()["unconfirmed_completions"] == 1
     assert driver.health()["last_command"]["confirmed"] is False
     await client.close()
+
+
+async def test_p03_error_about_an_earlier_command_does_not_refuse_this_one():
+    """"Cancelled" can only concern a command the camera had accepted. Taking
+    it for a refusal of the next one sent that one again over HTTP."""
+    camera = FakeCamera()
+    client = await ready_client(camera)
+    driver, cgi = make_driver(client)
+    camera.inject = [ERROR_CANCELLED]  # arrives ahead of this command's ACK
+
+    assert await driver.move_to_preset(2) is True
+
+    cgi.assert_not_called()
+    assert client.last_outcome is ViscaOutcome.COMPLETED
+    assert client.stale_discarded >= 1
+    await client.close()
+
+
+async def test_p03_error_after_the_ack_is_uncertain_and_never_replayed():
+    camera = FakeCamera()
+    client = await ready_client(camera)
+    driver, cgi = make_driver(client)
+    camera.mode = "ack_then_error"
+
+    assert await driver.move_to_preset(4) is False
+
+    cgi.assert_not_called()
+    assert client.last_outcome is ViscaOutcome.UNCERTAIN
+    assert client.health()["uncertain_commands"] == 1
+    await client.close()
+
+
+async def test_p03_error_on_another_socket_after_the_ack_is_not_this_commands():
+    camera = FakeCamera()
+    client = await ready_client(camera)
+    driver, cgi = make_driver(client)
+    camera.completion_delay = 0.06
+
+    move = asyncio.create_task(driver.move_to_preset(4))
+    await until(lambda: client.last_reply_at["ack"] is not None)
+    camera.reader.feed_data(bytes([0x90, 0x62, 0x04, 0xFF]))  # socket 2; ours is 1
+
+    assert await move is True
+    assert client.last_outcome is ViscaOutcome.COMPLETED
+    cgi.assert_not_called()
+    await client.close()
+
+
+async def test_p03_late_completion_of_an_unacked_command_does_not_complete_the_next():
+    camera = FakeCamera()
+    client = await ready_client(camera, max_consecutive_timeouts=5, completion_timeout=0.05)
+    camera.mode = "silent"
+    assert await client.recall_preset(3) is ViscaOutcome.NO_ACK
+
+    # The first recall did reach the camera; its completion turns up now.
+    camera.mode = "normal"
+    camera.inject = [COMPLETION]
+    camera.completion_delay = 0.3  # this command's own completion is still far off
+    outcome = await client.recall_preset(4)
+
+    assert outcome is ViscaOutcome.ACCEPTED, "the other command's completion is not this one's"
+    assert client.stale_discarded >= 1
+    await client.close()
+
+
+async def test_p03_transport_closed_under_a_sent_command_is_uncertain():
+    camera = FakeCamera()
+    client = await ready_client(camera, completion_timeout=1.0)
+    driver, cgi = make_driver(client)
+    camera.completion_delay = 0.5
+
+    move = asyncio.create_task(driver.move_to_preset(4))
+    await until(lambda: client.last_reply_at["ack"] is not None)
+    await client.close()
+
+    assert await move is False
+    assert client.last_outcome is ViscaOutcome.UNCERTAIN
+    cgi.assert_not_called()
+
+
+async def test_udp_datagrams_nobody_is_reading_do_not_pile_up():
+    loop = asyncio.get_running_loop()
+    camera, _ = await loop.create_datagram_endpoint(
+        asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0)
+    )
+    port = camera.get_extra_info("sockname")[1]
+    client = ViscaOverIPClient("127.0.0.1", port, use_udp=True)
+    await client._open_udp()
+    try:
+        ours = client._udp_transport.get_extra_info("sockname")
+        for _ in range(300):
+            camera.sendto(ACK, ours)
+        await until(lambda: client.stale_discarded > 0)
+
+        assert client._udp_queue.qsize() <= visca_module._UDP_QUEUE_MAX
+    finally:
+        client._udp_transport.close()
+        camera.close()
 
 
 async def test_p03_completed_move_is_the_only_confirmed_result():

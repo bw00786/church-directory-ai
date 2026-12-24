@@ -210,6 +210,24 @@ async def test_a01_connect_accepted_but_no_session_is_not_connected(rig):
     assert service.session_state() == "hardware_disconnected"
 
 
+async def test_a01_nothing_is_told_connected_before_the_status_confirms_it(rig, bus):
+    service, bridge = rig
+    bridge.connect_makes_session = False
+
+    assert not await service.connect()
+
+    # No "connected" then "disconnected" pair, and the bridge's memory of a
+    # program input is not kept as the switcher's state.
+    assert bus.named("ATEM_CONNECTION_CHANGED") == []
+    assert service._state is None
+
+    bridge.connect_makes_session = True
+    assert await service.connect()
+    changes = [event["payload"]["connected"] for event in bus.named("ATEM_CONNECTION_CHANGED")]
+    assert changes == [True]
+    assert service._state.program_input == 3
+
+
 async def test_a01_unreachable_bridge_is_reported_without_its_address(rig, monkeypatch):
     service, bridge = rig
     bridge.reachable = False
@@ -348,7 +366,17 @@ Interface: 192.0.2.5 --- 0x7
 ? (192.0.2.22) at (incomplete) on en0 ifscope [ethernet]
 """
     assert _arp_rows(windows)["192.0.2.20"] == SWITCHER_MAC
-    assert _arp_rows(unix) == {"192.0.2.21": "7c:2e:d:0:0:2"}
+    # macOS drops the leading zero of an octet; it is put back.
+    assert _arp_rows(unix) == {"192.0.2.21": "7c:2e:0d:00:00:02"}
+
+
+def test_a02_a_mac_printed_without_leading_zeros_still_matches(resolver, monkeypatch):
+    monkeypatch.setattr(settings, "atem_resolve_mac", "")
+    assert resolver._matches("7c:2e:d:0:0:2"), "the maker's prefix 7c:2e:0d"
+
+    monkeypatch.setattr(settings, "atem_resolve_mac", "7C-2E-0D-00-00-02")
+    assert resolver._matches("7c:2e:d:0:0:2")
+    assert not resolver._matches("7c:2e:d:0:0:3")
 
 
 async def test_a02_a_single_prefix_match_is_used_but_marked_low_confidence(resolver):

@@ -338,3 +338,15 @@ async def test_observe_path_honours_mode_via_queue(monkeypatch, policy):
 
 async def _none():
     return None
+
+
+def test_losing_a_roles_audio_is_not_recorded_as_the_speaker_stopping():
+    engine = ActionEngine(PolicyEngine())
+    runtime = AIDirectorRuntime(action_engine=engine)
+    runtime.observe_event("AUDIO_STARTED", {"speaker_role": "Pastor"})
+    assert "pastor" in engine._speaking_since
+
+    runtime.observe_event("AUDIO_UNAVAILABLE", {"speaker_role": "Pastor", "speaking": False})
+
+    assert "pastor" not in engine._speaking_since, "no longer known to be speaking"
+    assert "pastor" not in engine._last_stopped_at, "and not known to have stopped"

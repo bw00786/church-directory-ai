@@ -52,8 +52,11 @@ MEMORY_CATEGORY = "operator_shot"
 EVENT_OPERATOR_SHOT = "OPERATOR_SHOT"
 
 # Bus events the recorder consumes (payloads: app.atem.events, audio_observer, whisper).
-CONSUMED_EVENTS = ("PROGRAM_CHANGED", "PREVIEW_CHANGED", "AUDIO_STARTED", "AUDIO_STOPPED", "TRANSCRIPT",
-                   "PTZ_PRESTAGED")
+CONSUMED_EVENTS = ("PROGRAM_CHANGED", "PREVIEW_CHANGED", "AUDIO_STARTED", "AUDIO_STOPPED",
+                   "AUDIO_UNAVAILABLE", "TRANSCRIPT", "PTZ_PRESTAGED")
+# AUDIO_UNAVAILABLE: the role is no longer known to be speaking, so a shot
+# taken while its audio is missing is not learned as "while this role spoke".
+_AUDIO_EVENTS = ("AUDIO_STARTED", "AUDIO_STOPPED", "AUDIO_UNAVAILABLE")
 
 _TRANSCRIPT_LINES = 200
 _MAX_KEYS = 500
@@ -423,6 +426,11 @@ class OperatorShotRecorder:
         else:
             self._speaking.discard(role)
 
+    def _on_audio_event(self, event: str, payload: dict) -> None:
+        role = payload.get("speaker_role") or payload.get("role")
+        speaking = payload.get("speaking", event == "AUDIO_STARTED")
+        self.on_audio(str(role or ""), bool(speaking))
+
     async def handle(self, message) -> Optional[dict]:
         """Apply one bus message; returns the sample recorded, if any."""
         if not isinstance(message, dict):
@@ -438,10 +446,8 @@ class OperatorShotRecorder:
             preview = payload.get("preview_input")
             if preview is not None:
                 self._preview = int(preview)
-        elif event in ("AUDIO_STARTED", "AUDIO_STOPPED"):
-            role = payload.get("speaker_role") or payload.get("role")
-            speaking = payload.get("speaking", event == "AUDIO_STARTED")
-            self.on_audio(str(role or ""), bool(speaking))
+        elif event in _AUDIO_EVENTS:
+            self._on_audio_event(event, payload)
         elif event == "TRANSCRIPT":
             self.on_transcript(str(payload.get("role", "")), str(payload.get("text", "")),
                                is_singing=payload.get("is_singing"))

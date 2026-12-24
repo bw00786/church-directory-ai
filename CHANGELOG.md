@@ -36,19 +36,23 @@ the migration notes, risk and rollback, and the on-site checklist.
   feed reconnects with a 2-30 s jittered backoff and one alert per outage. The
   USB device is matched by name and host API and must carry the mapped
   channels; the default microphone is never opened in its place; a stalled
-  stream is reopened.
-- **EasyWorship.** A pinned host and port are never replaced by another
-  machine; mDNS fills in only what was left unpinned, or follows the named
-  server after the pinned address stops answering. Several advertised
+  stream is reopened, and the audio device list is re-read only when the
+  desk is not listed and no other audio stream would be closed by it.
+- **EasyWorship.** A pinned host is never replaced by another machine; mDNS
+  fills in only what was left unpinned, and can refresh a pinned port only
+  from the pinned machine's own advertisement. A server with the configured
+  name advertised elsewhere is reported, not followed. Several advertised
   servers with nothing to choose between them: none is used. Pairing requests
-  back off and are not sent on each dropped command. Commands report
+  back off, across reconnects too, and are not sent on each dropped command.
+  The link uses TCP keepalive. Commands report
   `confirmed`, `sent`, `not_sent`, `uncertain`, `suppressed` or `failed`;
   nothing is sent late after a reconnect; an unconfirmed next/previous is not
   sent again until EasyWorship reports its position. REST: 503 not sent, 409
   held, 502 otherwise. The wizard's Discover saves host, port and server name.
 - **Readiness.** New down-state wording for `atem`, `easyworship` and
   `mixer`. The public `/health/ready` no longer includes each camera's
-  address, nor the text of a failing probe's exception.
+  address, the database host, the Ollama URL, or the text of a failing
+  probe's exception.
 - **New settings:** `CAMERA_1_VISCA_FRAMING`, `CAMERA_1_HTTP_AUTH`,
   `MGX_USB_HOST_API`, `EASYWORSHIP_REPEAT_GUARD_SECONDS`. New rig camera
   field: `visca_framing`.

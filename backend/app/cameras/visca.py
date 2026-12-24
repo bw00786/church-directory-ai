@@ -67,6 +67,12 @@ class ViscaRefused(ViscaError):
     """Raised when the camera answered with a VISCA error reply."""
 
 
+class ViscaAborted(ViscaError):
+    """Raised when a command that was sent ended without a verdict: an error
+    after the camera had accepted it, or the transport closed under it. The
+    camera may have acted, so it is never sent again."""
+
+
 class ViscaOutcome(str, Enum):
     """What is known about one command after its exchange ended."""
 
@@ -180,7 +186,18 @@ def _is_visca_reply(packet: bytes) -> bool:
     return len(packet) >= 3 and bool(packet[0] & 0x80) and packet[-1] == 0xFF
 
 
-_FAILED_AS = {ViscaNotSent: ViscaOutcome.NOT_SENT, ViscaRefused: ViscaOutcome.REFUSED}
+_FAILED_AS = {
+    ViscaNotSent: ViscaOutcome.NOT_SENT,
+    ViscaRefused: ViscaOutcome.REFUSED,
+    ViscaAborted: ViscaOutcome.UNCERTAIN,
+}
+
+# Error codes that can only concern a command the camera had already accepted
+# ("cancelled", "no socket"). Seen before this exchange's ACK, they are about
+# an earlier command.
+_ERRORS_OF_ACCEPTED_COMMANDS = frozenset({0x04, 0x05})
+# Datagrams kept while nothing is reading them; beyond this the oldest go.
+_UDP_QUEUE_MAX = 64
 
 
 @dataclass
@@ -220,6 +237,7 @@ class _Exchange:
     acked: bool = False
     ack_socket: Optional[int] = None
     abandoned: bool = False  # the caller was cancelled before anything was sent
+    sent: bool = False  # the bytes were handed to the transport
 
 
 def _first_set(*values):
@@ -402,11 +420,15 @@ class ViscaOverIPClient:
 
     async def _open_udp(self) -> None:
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue(maxsize=_UDP_QUEUE_MAX)
         client = self
 
         class _Proto(asyncio.DatagramProtocol):
             def datagram_received(self, data, addr):  # noqa: ANN001
+                if queue.full():
+                    # Nothing is reading (the link is idle): keep the newest.
+                    queue.get_nowait()
+                    client.stale_discarded += 1
                 queue.put_nowait(data)
 
             def error_received(self, exc):  # noqa: ANN001
@@ -670,7 +692,11 @@ class ViscaOverIPClient:
             return await asyncio.shield(task)
         except asyncio.CancelledError:
             if task.cancelled():
-                raise ViscaError("transport closed during the exchange") from None
+                if exchange.sent:
+                    # The camera may already be acting on it.
+                    self.uncertain_commands += 1
+                    raise ViscaAborted("transport closed after the command was sent") from None
+                raise ViscaNotSent("transport closed before the command was sent") from None
             exchange.abandoned = True
             raise
 
@@ -693,6 +719,7 @@ class ViscaOverIPClient:
             if not self._connected:
                 raise ViscaNotSent("not connected")
             await self._send(exchange)
+            exchange.sent = True
             exchange.deadline = time.monotonic() + self.ack_timeout
             while True:
                 reply = await self._step(exchange)
@@ -744,6 +771,9 @@ class ViscaOverIPClient:
             return ViscaReply(acked=True, completed=False)
         self._consecutive_timeouts += 1
         self._flush_before_send = True
+        # The camera may have had the command all the same. If its completion
+        # turns up later it is that command's, not the next one's.
+        self._owe_completion()
         self._record_error("ACK timeout")
         if self._consecutive_timeouts >= self.max_consecutive_timeouts:
             self._mark_disconnected(f"{self._consecutive_timeouts} consecutive VISCA timeouts")
@@ -771,7 +801,7 @@ class ViscaOverIPClient:
         if category == 0x50:
             return self._on_done(exchange, packet)
         if category == 0x60:
-            return self._on_error(packet)
+            return self._on_error(exchange, packet)
         # Unknown category (e.g. network change notification); ignore.
         logger.debug("VISCA unexpected packet ignored", packet=packet.hex())
         return None
@@ -818,11 +848,33 @@ class ViscaOverIPClient:
         self._note_reply("inquiry")
         return ViscaReply(acked=True, completed=True, packet=packet)
 
-    def _on_error(self, packet: bytes) -> None:
-        """``90 6y ee FF`` -- the camera is alive, the command was refused."""
+    def _on_error(self, exchange: _Exchange, packet: bytes) -> Optional[ViscaReply]:
+        """``90 6y ee FF`` -- the camera is alive and is reporting an error.
+
+        Whose error it is depends on its socket and on how far this exchange
+        has got. Before the ACK only "syntax", "buffer full" and "not
+        executable" can be about this command: it was refused and nothing
+        happened. After the ACK an error on this command's socket means it was
+        accepted and then stopped, which is not a refusal. Anything else is
+        about an earlier command.
+        """
         self._consecutive_timeouts = 0
+        if exchange.acked:
+            if (packet[1] & 0x0F) != exchange.ack_socket:
+                return self._stale_error(packet)
+            self.uncertain_commands += 1
+            self._record_error(f"VISCA error after ACK {packet.hex()}")
+            raise ViscaAborted(f"VISCA error after the command was accepted: {packet.hex()}")
+        if len(packet) > 2 and packet[2] in _ERRORS_OF_ACCEPTED_COMMANDS:
+            return self._stale_error(packet)
         self._record_error(f"VISCA error {packet.hex()}")
         raise ViscaRefused(f"VISCA error: {packet.hex()}")
+
+    def _stale_error(self, packet: bytes) -> None:
+        """An error about an earlier command: its completion will not come."""
+        if self._stale_completions:
+            self._stale_until.popleft()
+        return self._discard("stale", packet)
 
     def _note_reply(self, kind: str) -> None:
         """A valid reply arrived: the camera is there and speaks VISCA."""

@@ -422,15 +422,55 @@ async def test_m03_unplugged_device_is_stalled_and_restart_reopens_it(monkeypatc
     assert cap.status()["stalled"] is True
 
     assert await cap.restart() is True
-    assert refreshed == ["terminate", "initialize"], "PortAudio re-reads its device list"
+    assert refreshed == [], "a device that is still listed is simply reopened"
     assert cap.stalled is False
     assert cap.status()["device_opened"] == "Yamaha MGX16"
 
     fake._devices = [LAPTOP_MIC]  # still unplugged at the next attempt
     with pytest.raises(UsbCaptureError):
         await cap.restart()
+    assert refreshed == ["terminate", "initialize"], "not listed: PortAudio re-reads its devices"
     assert cap.running is False
     await cap.stop()
+
+
+async def test_m03_a_desk_plugged_in_after_startup_is_found_by_relisting(monkeypatch):
+    fake = HostApiSd([LAPTOP_MIC])
+    fake._terminate = lambda: None
+    fake._initialize = lambda: setattr(fake, "_devices", [_desk()])  # now it is listed
+    cap = _capture(monkeypatch, fake)
+    cap.device_name, cap.device_index = "MGX", None
+
+    assert await cap.restart() is True
+    assert cap.status()["device_opened"] == "Yamaha MGX16"
+    await cap.stop()
+
+
+@pytest.mark.parametrize("holder", ["identity", "headset"])
+async def test_m03_the_device_list_is_not_reread_under_another_stream(monkeypatch, holder):
+    """Re-reading the list closes every PortAudio stream in the process: it
+    would cut identity capture, or a prompt in the operator's headset."""
+    import sys
+
+    fake = HostApiSd([LAPTOP_MIC])
+    refreshed = []
+    fake._terminate = lambda: refreshed.append("terminate")
+    fake._initialize = lambda: refreshed.append("initialize")
+    cap = _capture(monkeypatch, fake)
+    cap.device_name, cap.device_index = "MGX", None
+    identity = SimpleNamespace(audio_capture_service=SimpleNamespace(running=holder == "identity"))
+    playback = SimpleNamespace(stream=object() if holder == "headset" else None)
+    monkeypatch.setitem(sys.modules, "app.identity.audio_capture", identity)
+    monkeypatch.setitem(
+        sys.modules, "app.voice.service", SimpleNamespace(_service=SimpleNamespace(playback=playback))
+    )
+
+    for _ in range(2):
+        with pytest.raises(UsbCaptureError):
+            await cap.restart()
+
+    assert refreshed == []
+    assert cap.running is False
 
 
 async def test_m03_observer_reopens_with_a_growing_delay(monkeypatch):

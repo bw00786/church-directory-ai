@@ -30,6 +30,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
+import socket
 import time
 import uuid
 from dataclasses import asdict, dataclass
@@ -70,7 +72,6 @@ SEND_UNCERTAIN = "uncertain"  # some or all of it may have reached EasyWorship
 SOURCE_PINNED = "pinned"  # EASYWORSHIP_REMOTE_HOST and _PORT, as written
 SOURCE_PINNED_HOST = "pinned_host"  # the pinned host; the port from its own advertisement
 SOURCE_MDNS = "mdns"  # found by discovery
-SOURCE_MDNS_NAME = "mdns_name"  # the pinned address stopped answering; the named server moved
 
 # What the last mDNS lookup came to.
 DISCOVERY_NOT_RUN = "not_run"
@@ -150,6 +151,7 @@ class EWServer:
     port: int
     name: str
     hostname: str = ""
+    addresses: tuple[str, ...] = ()  # every address advertised; ``host`` is the first
 
 
 def _fold(text: Optional[str]) -> str:
@@ -163,11 +165,12 @@ def _short_hostname(text: Optional[str]) -> str:
 
 
 def _same_host(wanted: str, server: EWServer) -> bool:
-    """Is ``server`` the machine the operator pinned (by address or by name)?"""
-    return _fold(wanted) == _fold(server.host) or _short_hostname(wanted) in {
-        _short_hostname(server.hostname),
-        _fold(server.name),
-    }
+    """Is ``server`` the machine the operator pinned (by address or by host
+    name)? The advertised service name does not count: any device can
+    advertise any name."""
+    if _fold(wanted) in {_fold(address) for address in (server.host, *server.addresses)}:
+        return True
+    return bool(server.hostname) and _short_hostname(wanted) == _short_hostname(server.hostname)
 
 
 def _load_or_create_uid() -> str:
@@ -214,7 +217,9 @@ class _Advertised:
         if not addresses or not info.port:
             return
         display = name.replace("." + MDNS_SERVICE_TYPE, "")
-        self.found[name] = EWServer(addresses[0], int(info.port), display, info.server or "")
+        self.found[name] = EWServer(
+            addresses[0], int(info.port), display, info.server or "", tuple(addresses)
+        )
         self.first.set()
 
     def servers(self) -> list[EWServer]:
@@ -314,6 +319,10 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         self._pair_timeout = pair_timeout
         self._pair_retry_seconds = pair_retry_seconds
         self._pair_retry_max_seconds = max(pair_retry_max_seconds, pair_retry_seconds)
+        # Pacing of pairing requests. It outlives a connection: a server that
+        # hangs up on an unpaired client must not be asked afresh each time.
+        self._pair_wait = pair_retry_seconds
+        self._pair_asked_at: Optional[float] = None
         self._discovery_seconds = (
             settings.easyworship_remote_discovery_seconds
             if discovery_seconds is None
@@ -362,15 +371,15 @@ class RemoteProtocolDriver(EasyWorshipDriver):
     async def _resolve_address(self) -> bool:
         """Settle ``host``/``port`` for the next attempt.
 
-        A pinned address is never replaced by a different machine. Discovery
-        supplies only what was left unpinned, or follows the *named* server
-        once the pinned address has stopped answering (its lease moved).
+        A pinned host is never replaced. Discovery supplies only what was
+        left unpinned, and, once a pinned port has stopped answering, the port
+        that the pinned machine itself now advertises.
         """
         if self._pinned_host and self._pinned_port:
             return await self._resolve_pinned()
         if self.endpoint_source and self.host and self.port:
             return True  # found earlier and not yet contradicted
-        server = await self._discover(at_pinned_host=True)
+        server = await self._discover()
         if server is None:
             return False
         self._use(server, SOURCE_PINNED_HOST if self._pinned_host else SOURCE_MDNS)
@@ -379,17 +388,37 @@ class RemoteProtocolDriver(EasyWorshipDriver):
     async def _resolve_pinned(self) -> bool:
         self.host, self.port = self._pinned_host, self._pinned_port
         self.endpoint_source, self._server_in_use = SOURCE_PINNED, None
-        if self._pinned_failed and self.server_name:
-            moved = await self._discover(at_pinned_host=False)
-            if moved is not None and (moved.host, moved.port) != (self.host, self.port):
-                self._warn_once(
-                    "moved",
-                    "The pinned EasyWorship address is not answering; following the named "
-                    "server to where it is advertised now. Update EASYWORSHIP_REMOTE_HOST.",
-                    server=moved.name,
-                )
-                self._use(moved, SOURCE_MDNS_NAME)
+        if not self._pinned_failed:
+            return True
+        # EasyWorship announces its port, and the port can change when it
+        # restarts. Only the pinned machine's own advertisement is believed.
+        here = await self._discover()
+        if here is not None and here.port != self._pinned_port:
+            self._warn_once(
+                "port",
+                "The pinned EasyWorship port is not answering; using the port the pinned "
+                "host advertises now. Update EASYWORSHIP_REMOTE_PORT.",
+                server=here.name,
+            )
+            self._use(here, SOURCE_PINNED_HOST)
+        elif here is None and self._named_elsewhere():
+            self._warn_once(
+                "elsewhere",
+                "A server with the configured name is advertised at another address. The "
+                "pinned address is kept; update EASYWORSHIP_REMOTE_HOST if EasyWorship moved.",
+            )
         return True
+
+    def _named_elsewhere(self) -> bool:
+        """Is a server with the configured name advertised somewhere other
+        than the pinned host? Reported, never followed: a name proves nothing."""
+        if not (self.server_name and self._pinned_host):
+            return False
+        return any(
+            _fold(server.name) == _fold(self.server_name)
+            and not _same_host(self._pinned_host, server)
+            for server in self._servers_seen
+        )
 
     def _use(self, server: EWServer, source: str) -> None:
         if source != SOURCE_PINNED_HOST:
@@ -405,13 +434,13 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             source=source,
         )
 
-    async def _discover(self, *, at_pinned_host: bool) -> Optional[EWServer]:
+    async def _discover(self) -> Optional[EWServer]:
         if self._discovery_seconds <= 0:
             self._discovery = DISCOVERY_OFF
             return None
         self._servers_seen = await discover_servers(self._discovery_seconds)
         self._discovered_at = time.monotonic()
-        chosen, self._discovery = self._select(self._servers_seen, at_pinned_host)
+        chosen, self._discovery = self._select(self._servers_seen)
         if chosen is None:
             self._warn_once(
                 f"discovery:{self._discovery}",
@@ -421,12 +450,10 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             )
         return chosen
 
-    def _select(
-        self, servers: list[EWServer], at_pinned_host: bool
-    ) -> tuple[Optional[EWServer], str]:
+    def _select(self, servers: list[EWServer]) -> tuple[Optional[EWServer], str]:
         if not servers:
             return None, DISCOVERY_NONE
-        wanted = [server for server in servers if self._is_wanted(server, at_pinned_host)]
+        wanted = [server for server in servers if self._is_wanted(server)]
         if not wanted:
             return None, DISCOVERY_NO_MATCH
         if len(wanted) > 1:
@@ -437,12 +464,10 @@ class RemoteProtocolDriver(EasyWorshipDriver):
                 return None, DISCOVERY_AMBIGUOUS
         return wanted[0], DISCOVERY_FOUND
 
-    def _is_wanted(self, server: EWServer, at_pinned_host: bool) -> bool:
+    def _is_wanted(self, server: EWServer) -> bool:
         if self.server_name and _fold(server.name) != _fold(self.server_name):
             return False
-        if at_pinned_host and self._pinned_host:
-            return _same_host(self._pinned_host, server)
-        return True
+        return not self._pinned_host or _same_host(self._pinned_host, server)
 
     def _warn_once(self, key: str, message: str, **fields) -> None:
         """One warning per outage for each kind of trouble; debug after that."""
@@ -546,11 +571,12 @@ class RemoteProtocolDriver(EasyWorshipDriver):
 
         self._pinned_failed = self._pinned_failed and self.endpoint_source != SOURCE_PINNED
         self.last_error = None
+        _enable_keepalive(self._writer)
         self.state.connected = True
         self._notify()
         self._reader_task = asyncio.create_task(self._read_loop())
         self._heartbeat_task = asyncio.create_task(self._heartbeat_loop())
-        await self._send_pair_request()
+        await self._request_pairing_if_due()
         try:
             await asyncio.wait_for(self._paired_event.wait(), self._pair_timeout)
         except asyncio.TimeoutError:
@@ -577,8 +603,11 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             error=type(error).__name__,
         )
         self._reader = self._writer = None
-        if self.endpoint_source == SOURCE_PINNED:
+        if self._pinned_host and self._pinned_port:
+            # Pinned in full: it stays, whichever port was just tried.
             self._pinned_failed = True
+            self.host, self.port = self._pinned_host, self._pinned_port
+            self.endpoint_source, self._server_in_use = SOURCE_PINNED, None
             return
         # A DHCP lease change moves the PC (and the announced port): what
         # discovery supplied is dropped and looked up again next time. What
@@ -624,6 +653,18 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         self.last_send = SEND_OK
         return True
 
+    async def _request_pairing_if_due(self) -> bool:
+        """Ask to pair, unless it was asked too recently. Each request can
+        raise a prompt on the EasyWorship machine, so the wait between them
+        doubles, across reconnects, until a request is granted."""
+        now = time.monotonic()
+        if self._pair_asked_at is not None:
+            if now - self._pair_asked_at < self._pair_wait:
+                return False
+            self._pair_wait = min(self._pair_wait * 2, self._pair_retry_max_seconds)
+        self._pair_asked_at = now
+        return await self._send_pair_request()
+
     async def _send_pair_request(self) -> bool:
         self.pair_requests += 1
         return await self._send(
@@ -637,25 +678,18 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         )
 
     async def _heartbeat_loop(self) -> None:
-        last_heartbeat = last_pair_retry = time.monotonic()
-        pair_wait = self._pair_retry_seconds
+        last_heartbeat = time.monotonic()
         tick = min(1.0, self._pair_retry_seconds, self._heartbeat_seconds)
         while True:
             await asyncio.sleep(tick)
             if self._writer is None:
                 return
             now = time.monotonic()
-            if self.state.paired:
-                pair_wait = self._pair_retry_seconds
-                if now - last_heartbeat >= self._heartbeat_seconds:
-                    last_heartbeat = now
-                    await self._send_command("heartbeat")
-            elif now - last_pair_retry >= pair_wait:
-                # Ask again, less and less often: each request can prompt the
-                # operator at the EasyWorship machine.
-                last_pair_retry = now
-                pair_wait = min(pair_wait * 2, self._pair_retry_max_seconds)
-                await self._send_pair_request()
+            if not self.state.paired:
+                await self._request_pairing_if_due()
+            elif now - last_heartbeat >= self._heartbeat_seconds:
+                last_heartbeat = now
+                await self._send_command("heartbeat")
 
     async def _read_loop(self) -> None:
         assert self._reader is not None
@@ -710,6 +744,8 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             logger.info("Paired with EasyWorship", host=self.host, port=self.port)
         self.state.paired = True
         self._pair_refused = False
+        self._pair_wait = self._pair_retry_seconds
+        self._pair_asked_at = None
         self._paired_server = self._server_in_use
         self.last_error = None
         # The outage is over: retry pacing and its warnings start afresh.
@@ -726,13 +762,9 @@ class RemoteProtocolDriver(EasyWorshipDriver):
         s.black = m.get("black") is True
         s.clear = m.get("clear") is True
         for key in ("pres_no", "slide_no", "pres_rowid", "slide_rowid", "rectype", "permissions"):
-            value = m.get(key)
-            if isinstance(value, bool):
-                continue
-            if isinstance(value, (int, float)):
-                setattr(s, key, int(value))
-            elif isinstance(value, str) and value.lstrip("-").isdigit():
-                setattr(s, key, int(value))
+            number = _whole_number(m.get(key))
+            if number is not None:
+                setattr(s, key, number)
         for key in ("schedulerev", "liverev", "imagehash"):
             value = m.get(key)
             if isinstance(value, (str, int)):
@@ -805,6 +837,9 @@ class RemoteProtocolDriver(EasyWorshipDriver):
             "endpoint_source": self.endpoint_source,
             "pinned_host": self._pinned_host,
             "pinned_port": self._pinned_port,
+            # A server with the configured name is advertised at another
+            # address than the pinned one. It is not followed.
+            "named_server_elsewhere": not self.state.connected and self._named_elsewhere(),
             "wanted_server_name": self.server_name,
             "server_name": self._server_in_use,
             "discovery": {
@@ -898,6 +933,40 @@ class RemoteProtocolDriver(EasyWorshipDriver):
     async def _toggle_overlay(self, which: str) -> bool:
         current = getattr(self.state, which)
         return await self.set_overlays(**{which: not current})
+
+
+def _enable_keepalive(writer: Optional[asyncio.StreamWriter]) -> None:
+    """Have the OS notice a dead peer. EasyWorship is silent while idle, so
+    without this a link that died quietly looks open, and a command written
+    to it could be delivered when the path comes back."""
+    sock = writer.get_extra_info("socket") if writer is not None else None
+    if sock is None:
+        return
+    with contextlib.suppress(OSError, AttributeError, ValueError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "SIO_KEEPALIVE_VALS"):  # Windows: on, idle ms, interval ms
+            sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 10_000, 3_000))
+            return
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+        if idle is not None:
+            sock.setsockopt(socket.IPPROTO_TCP, idle, 10)
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 3)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+
+
+def _whole_number(value: object) -> Optional[int]:
+    """A status field as an integer, or None when it is not a number. JSON
+    allows ``Infinity`` and ``NaN``; a position is neither."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else None
+    if isinstance(value, str) and value.lstrip("-").isdigit():
+        return int(value)
+    return None
 
 
 def _decode_line(raw: bytes) -> Optional[dict]:

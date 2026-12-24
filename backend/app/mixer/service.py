@@ -39,6 +39,7 @@ from app.config import settings
 from app.events.bus import event_bus
 from app.logging_config import get_logger
 from app.services.timing import age, jittered, remaining
+from app.vision.endpoints import mask_url
 
 logger = get_logger(__name__)
 
@@ -58,6 +59,9 @@ RECONNECT_INITIAL_SECONDS = 2.0
 RECONNECT_MAX_SECONDS = 30.0
 RECONNECT_JITTER = 0.25
 SONG_POLL_SECONDS = 0.2
+# Channel numbers above this are not a desk's: a feed that sends them is
+# malformed, and must not be able to grow the meter table without limit.
+_MAX_METER_CHANNEL = 256
 
 
 def api_url_from_ws(ws_url: str) -> str:
@@ -106,7 +110,9 @@ class MixerService:
         if self._task is not None:
             return
         self._task = asyncio.create_task(self._reader_loop())
-        logger.info("Mixer service started", ws_url=self.ws_url, api_url=self.api_url)
+        logger.info(
+            "Mixer service started", ws_url=mask_url(self.ws_url), api_url=mask_url(self.api_url)
+        )
 
     async def stop(self) -> None:
         if self._task is not None:
@@ -324,7 +330,7 @@ class MixerService:
             async with websockets.connect(self.ws_url) as ws:
                 self._connected = True
                 self._connected_at = time.monotonic()
-                logger.info("Mixer meter feed connected", ws_url=self.ws_url)
+                logger.info("Mixer meter feed connected", ws_url=mask_url(self.ws_url))
                 async for raw in ws:
                     self._ingest(raw)
         except asyncio.CancelledError:
@@ -588,10 +594,12 @@ def _meter_reading(meter) -> Optional[Tuple[int, float]]:
     try:
         channel = int(meter["channel"])
         level = float(meter["rms_db"])
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
     if level != level:  # NaN
         return None
+    if not 0 <= channel <= _MAX_METER_CHANNEL:
+        return None  # no desk has this channel; it would only grow the table
     return channel, level
 
 

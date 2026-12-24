@@ -10,6 +10,7 @@ M05  recovery needs fresh meters; roles map to their own channels
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -427,3 +428,66 @@ def test_m05_each_role_reads_its_own_channel(clock, monkeypatch):
 
 def test_observation_is_available_unless_it_says_otherwise():
     assert AudioObservation(channel=1, speaker_role="pastor", speaking=True).available is True
+
+
+def test_meters_with_numbers_no_desk_has_are_malformed_not_stored(clock):
+    service = live_service((1, -20.0))
+    service._ingest(
+        json.dumps(
+            {
+                "type": "meters",
+                "data": [
+                    {"channel": float("inf"), "rms_db": -10.0},
+                    {"channel": 10**9, "rms_db": -10.0},
+                    {"channel": -1, "rms_db": -10.0},
+                ],
+            }
+        )
+    )
+
+    assert service.status()["malformed_frames"] == 3
+    assert service.levels() == {1: -20.0}
+
+
+def test_the_feed_address_is_logged_without_a_login():
+    from app.vision.endpoints import mask_url
+
+    assert mask_url("ws://operator:hunter2@192.0.2.30:9000/ws?token=abc") == "ws://192.0.2.30:9000/ws"
+
+
+async def test_a_failed_observation_pass_leaves_speech_unknown_and_the_loop_alive(monkeypatch):
+    bus_events: list[dict] = []
+    monkeypatch.setattr(observer_module.event_bus, "publish", bus_events.append)
+    context = ServiceContext()
+    monkeypatch.setattr(observer_module, "service_context", context)
+    monkeypatch.setattr(settings, "speech_active_db", -40.0)
+    monkeypatch.setattr(settings, "mgx_usb_enabled", False)
+    monkeypatch.setattr(
+        observer_module,
+        "configured_role_channels",
+        lambda: [SimpleNamespace(channel=1, role="pastor")],
+    )
+    observer = AudioObserver()
+    observer.poll_seconds = 0.01
+    observer._observe_meter(1, "pastor", -20.0)
+    assert context.speaking_roles["pastor"]["speaking"] is True
+
+    passes = {"n": 0}
+
+    async def failing(mixer):
+        passes["n"] += 1
+        raise RuntimeError("meter read at ws://192.0.2.30:9000 failed")
+
+    monkeypatch.setattr(observer, "_observe_once", failing)
+    observer._running = True
+    task = asyncio.create_task(observer._run())
+    await asyncio.sleep(0.08)
+    observer._running = False
+    await task
+
+    assert passes["n"] >= 3, "one bad pass does not end observation"
+    entry = context.speaking_roles["pastor"]
+    assert entry["speaking"] is False and entry["available"] is False
+    assert context.audio_available("pastor") is False
+    names = [event["event"] for event in bus_events]
+    assert names == ["AUDIO_STARTED", "AUDIO_UNAVAILABLE"], "unknown, not stopped, and said once"

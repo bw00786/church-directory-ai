@@ -305,8 +305,12 @@ class AtemService:
                 self._last_ip = ip
             # A fresh bridge session may have different capabilities; re-detect.
             self._mic_mute_supported = None
-            self._set_connected(connected, "connect")
-            return await self._confirm_session(ip)
+            confirmed = await self._confirm_session(ip, accepted=connected)
+            self._set_connected(confirmed, "connect")
+            if confirmed:
+                await self.get_state()
+                logger.info("ATEM connected", atem_ip=ip, mock=self.mock)
+            return self._connected
         except Exception as e:
             # The exception text can carry the bridge URL; its type is enough.
             logger.error("ATEM connection error", error=type(e).__name__)
@@ -362,20 +366,20 @@ class AtemService:
         self.last_connect_error = None if connected else _clean_error(result.get("error"))
         return connected, ip
 
-    async def _confirm_session(self, ip: Optional[str]) -> bool:
+    async def _confirm_session(self, ip: Optional[str], *, accepted: bool) -> bool:
         """The bridge saying "ok" to /connect is not a session: read the
-        status and believe that."""
-        if not self._connected:
+        status and believe that, before anything is told the switcher is
+        connected. What an unconfirmed bridge reports is not kept as state."""
+        if not accepted:
             logger.warning("Failed to connect to ATEM", atem_ip=ip, error=self.last_connect_error)
             return False
-        state = await self.get_state()
-        if state is not None:
-            self._state = state
-        if not self._connected:
+        if self.mock:
+            return True
+        status = await self._read_status()
+        if not status.get("connected", False):
             self.last_connect_error = "bridge accepted the connect but reports no switcher session"
             logger.warning("ATEM bridge reports no switcher session", atem_ip=ip)
             return False
-        logger.info("ATEM connected", atem_ip=ip, mock=self.mock)
         return True
 
     async def disconnect(self) -> bool:

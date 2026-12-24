@@ -127,21 +127,72 @@ async def test_e01_discovery_trouble_is_warned_about_once_per_outage(mdns, monke
 
 
 # -- E02: the pinned endpoint ------------------------------------------------
-async def test_e02_a_pinned_endpoint_is_never_replaced_by_another_machine(ew, mdns):
+async def test_e02_a_pinned_endpoint_is_never_replaced_by_another_machine(mdns, monkeypatch):
     dead = closed_port()
-    mdns.servers = [EWServer("127.0.0.1", ew.port, "Another room")]
+    attempts = []
+
+    async def refuse(host, port, **kwargs):
+        attempts.append((host, port))
+        raise ConnectionRefusedError("refused")
+
+    monkeypatch.setattr(asyncio, "open_connection", refuse)
+    # Another machine advertises itself, under the very name that is configured.
+    mdns.servers = [EWServer(ELSEWHERE, 5555, "Sanctuary", "other-pc.local.", (ELSEWHERE,))]
     driver = RemoteProtocolDriver(
-        "127.0.0.1", dead, uid="u", discovery_seconds=0.1, connect_timeout=0.5
+        "127.0.0.1",
+        dead,
+        uid="u",
+        server_name="Sanctuary",
+        discovery_seconds=0.1,
+        connect_timeout=0.5,
+    )
+
+    for _ in range(4):
+        assert await driver._open_once() is False
+
+    assert set(attempts) == {("127.0.0.1", dead)}
+    assert (driver.host, driver.port) == ("127.0.0.1", dead)
+    info = driver.connection_info()
+    assert info["stage"] == "service_unreachable"
+    assert info["last_error"] == "connect failed: ConnectionRefusedError"
+    assert info["named_server_elsewhere"] is True  # reported, not followed
+
+
+async def test_e02_a_stale_pinned_port_is_refreshed_from_the_same_machine(ew, mdns):
+    dead = closed_port()
+    mdns.servers = [EWServer("127.0.0.1", ew.port, "Sanctuary")]
+    driver = RemoteProtocolDriver(
+        "127.0.0.1",
+        dead,
+        uid="u",
+        discovery_seconds=0.1,
+        connect_timeout=0.5,
+        pair_timeout=2.0,
+        backoff=(0.02,),
+    )
+    try:
+        assert await driver.connect() is True
+
+        info = driver.connection_info()
+        assert info["endpoint_source"] == "pinned_host"
+        assert (info["host"], info["port"]) == ("127.0.0.1", ew.port)
+        assert info["pinned_port"] == dead  # what the operator wrote is untouched
+        assert mdns.calls == 1  # the pinned address was tried first, on its own
+    finally:
+        await driver.disconnect()
+
+
+async def test_e02_with_discovery_off_a_pinned_endpoint_is_simply_retried(mdns):
+    dead = closed_port()
+    driver = RemoteProtocolDriver(
+        "127.0.0.1", dead, uid="u", discovery_seconds=0, connect_timeout=0.5
     )
 
     for _ in range(3):
         assert await driver._open_once() is False
 
-    assert ew.connections == 0
+    assert mdns.calls == 0
     assert (driver.host, driver.port) == ("127.0.0.1", dead)
-    info = driver.connection_info()
-    assert info["stage"] == "service_unreachable"
-    assert info["last_error"] == "connect failed: ConnectionRefusedError"
 
 
 async def test_e02_a_pinned_host_takes_only_its_own_port_from_mdns(ew, mdns, monkeypatch):
@@ -180,44 +231,14 @@ def test_e02_a_pinned_host_name_matches_the_advertised_host_name():
     assert _same_host("Worship-PC.local", server)
     assert _same_host(ELSEWHERE, server)
     assert not _same_host("other-pc", server)
+    assert not _same_host("Sanctuary", server)  # the service name proves nothing
 
 
-async def test_e02_a_stale_pinned_address_is_followed_by_server_name(ew, mdns):
-    dead = closed_port()
-    mdns.servers = [EWServer("127.0.0.1", ew.port, "Sanctuary")]
-    driver = RemoteProtocolDriver(
-        "127.0.0.1",
-        dead,
-        uid="u",
-        server_name="sanctuary",
-        discovery_seconds=0.1,
-        connect_timeout=0.5,
-        pair_timeout=2.0,
-        backoff=(0.02,),
-    )
-    try:
-        assert await driver.connect() is True
+def test_e02_a_pin_on_any_of_a_machines_addresses_matches():
+    server = EWServer("192.0.2.10", 1, "Sanctuary", "", ("192.0.2.10", "192.0.2.11"))
 
-        info = driver.connection_info()
-        assert info["endpoint_source"] == "mdns_name"
-        assert info["port"] == ew.port
-        assert info["pinned_port"] == dead  # what the operator wrote is untouched
-        assert mdns.calls == 1  # the pinned address was tried first, on its own
-    finally:
-        await driver.disconnect()
-
-
-async def test_e02_without_a_server_name_a_stale_pinned_address_is_not_followed(ew, mdns):
-    mdns.servers = [EWServer("127.0.0.1", ew.port, "Sanctuary")]
-    driver = RemoteProtocolDriver(
-        "127.0.0.1", closed_port(), uid="u", discovery_seconds=0.1, connect_timeout=0.5
-    )
-
-    for _ in range(3):
-        assert await driver._open_once() is False
-
-    assert mdns.calls == 0
-    assert ew.connections == 0
+    assert _same_host("192.0.2.11", server)
+    assert not _same_host("192.0.2.12", server)
 
 
 # -- several servers advertised ----------------------------------------------
@@ -253,7 +274,7 @@ def test_several_servers_the_one_paired_with_before_is_kept():
     driver._paired_server = "Sanctuary"
     servers = [EWServer(ELSEWHERE, 1, "Chapel"), EWServer("127.0.0.1", 2, "Sanctuary")]
 
-    chosen, result = driver._select(servers, at_pinned_host=True)
+    chosen, result = driver._select(servers)
 
     assert chosen.name == "Sanctuary"
     assert result == "found"
@@ -292,8 +313,8 @@ async def test_the_browse_collects_every_server_that_resolves():
     await asyncio.sleep(0)
 
     assert seen.servers() == [
-        EWServer("192.0.2.10", 5001, "Chapel", "chapel-pc.local."),
-        EWServer("192.0.2.11", 5002, "Sanctuary", "worship-pc.local."),
+        EWServer("192.0.2.10", 5001, "Chapel", "chapel-pc.local.", ("192.0.2.10",)),
+        EWServer("192.0.2.11", 5002, "Sanctuary", "worship-pc.local.", ("192.0.2.11",)),
     ]
 
 
@@ -361,14 +382,18 @@ async def test_e03_a_server_that_hangs_up_unpaired_is_retried_less_and_less():
     server = FakeEasyWorship(pair=False, close_unpaired=True)
     await server.start()
     driver = make_driver(
-        server, connect_timeout=0.5, pair_timeout=0.05, backoff=(0.02, 0.04, 0.08, 0.16, 0.32)
+        server,
+        connect_timeout=0.5,
+        pair_timeout=0.05,
+        pair_retry_seconds=0.05,
+        backoff=(0.02, 0.04, 0.08, 0.16, 0.32),
     )
     try:
         await driver.connect()
         await asyncio.sleep(0.6)
 
         # At the first step's pace this would be about 30 connections.
-        assert server.connections <= 8
+        assert 2 <= server.connections <= 8
         assert driver.connection_info()["retry_attempts"] >= 2
     finally:
         await driver.disconnect()
@@ -705,3 +730,43 @@ def test_a_failing_readiness_probe_does_not_publish_its_error_text():
     row = registry._safe("cameras", probe)
 
     assert row == {"status": "degraded", "detail": "probe failed: OSError"}
+
+
+async def test_pairing_requests_are_paced_across_reconnects():
+    """A server that hangs up on an unpaired client is not asked afresh on
+    every reconnect: each request can raise a prompt at the EasyWorship PC."""
+    server = FakeEasyWorship(pair=False, close_unpaired=True)
+    await server.start()
+    driver = make_driver(
+        server, connect_timeout=0.2, pair_timeout=0.05, pair_retry_seconds=0.1, backoff=(0.02,)
+    )
+    try:
+        await driver.connect()
+        await asyncio.sleep(0.6)
+
+        # Waits of 0.1, 0.2, 0.4 s between requests, however often it reconnects.
+        assert server.pair_requests <= 4
+    finally:
+        await driver.disconnect()
+        await server.stop()
+
+
+def test_a_status_with_a_non_finite_position_is_not_a_position():
+    driver = RemoteProtocolDriver("127.0.0.1", 1, uid="u", discovery_seconds=0)
+    driver._apply_status({"pres_no": 3, "slide_no": 2})
+
+    driver._apply_status({"pres_no": float("inf"), "slide_no": float("nan"), "pres_rowid": True})
+
+    assert (driver.state.pres_no, driver.state.slide_no, driver.state.pres_rowid) == (3, 2, None)
+
+
+async def test_the_link_asks_the_os_to_notice_a_dead_peer(ew):
+    import socket
+
+    driver = make_driver(ew)
+    try:
+        await driver.connect()
+        sock = driver._writer.get_extra_info("socket")
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+    finally:
+        await driver.disconnect()

@@ -209,6 +209,18 @@ async def test_http_response_without_camera_auth_is_reachable_but_unverified():
     assert result["http_status"] == 401
 
 
+async def test_a_host_that_makes_no_url_is_a_failed_probe_not_an_error():
+    driver = PTZOpticsDriver()
+    driver._visca = None
+    driver._client = SimpleNamespace(get=AsyncMock(side_effect=httpx.InvalidURL("bad host")))
+    driver._host = "camera test"
+
+    result = await driver.probe_connection()
+
+    assert result["connected"] is False
+    assert result["detail"] == "camera probe failed (InvalidURL)"
+
+
 # -- UDP sequence matching ----------------------------------------------------
 
 async def test_udp_replies_are_matched_to_request_sequence():

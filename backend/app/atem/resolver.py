@@ -39,7 +39,10 @@ _CONFIDENCE = {
 
 
 def _normal_mac(mac: str) -> str:
-    return (mac or "").strip().lower().replace("-", ":")
+    """Lower case, colons, two digits an octet: macOS prints ``7c:2e:d:0:0:2``
+    for ``7c:2e:0d:00:00:02``, which would match neither a MAC nor an OUI."""
+    octets = (mac or "").strip().lower().replace("-", ":").split(":")
+    return ":".join(octet.zfill(2) if octet else octet for octet in octets)
 
 
 def _arp_rows(output: str) -> dict[str, str]:
@@ -111,7 +114,7 @@ class AtemResolver:
         configured = _normal_mac(settings.atem_resolve_mac)
         if configured:
             return mac == configured
-        return mac.startswith(settings.atem_resolve_oui.lower())
+        return mac.startswith(_normal_mac(settings.atem_resolve_oui))
 
     def _arp_table(self) -> dict[str, str]:
         try:

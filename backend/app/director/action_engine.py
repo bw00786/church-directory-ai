@@ -138,6 +138,11 @@ class ActionEngine:
             self._speaking_since.pop(role, None)
             self._last_stopped_at[role] = at
 
+    def forget_audio(self, role: str) -> None:
+        """The role's audio is gone. It did not stop speaking, so no stop is
+        recorded; it is just no longer known to be speaking."""
+        self._speaking_since.pop(role, None)
+
     # -- pacing -----------------------------------------------------------------
     @property
     def last_program_change_at(self) -> Optional[float]:

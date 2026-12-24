@@ -83,7 +83,11 @@ async def test_connect_rescans_when_configured_ip_fails(monkeypatch):
 
     monkeypatch.setattr("app.atem.service.atem_resolver.resolve", fake_resolve)
     monkeypatch.setattr(service._client, "post", fake_post)
+    async def fake_status():
+        return {"connected": True}
+
     monkeypatch.setattr(service, "get_state", fake_get_state)
+    monkeypatch.setattr(service, "_read_status", fake_status)
 
     assert await service.connect() is True
     assert seen == ["192.168.4.22", "192.168.4.99"]

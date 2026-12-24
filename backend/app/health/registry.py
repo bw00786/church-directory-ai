@@ -189,13 +189,13 @@ def _audio() -> dict:
 def _ollama() -> dict:
     from app.agents.ollama_discovery import ollama_locator
 
+    # The address stays out of this row: /health/ is served without a login.
     info = ollama_locator.status()
-    base = info.get("base_url")
     if not settings.enable_ai_director:
-        return _component("off", "AI director disabled", base_url=base)
+        return _component("off", "AI director disabled")
     if info.get("enabled") and not info.get("host"):
-        return _component("degraded", "Ollama not discovered yet", base_url=base)
-    return _component("ok", f"configured ({info.get('source') or 'static'})", base_url=base)
+        return _component("degraded", "Ollama not discovered yet")
+    return _component("ok", f"configured ({info.get('source') or 'static'})")
 
 
 def _ai_director() -> dict:
@@ -285,8 +285,8 @@ def _database_probe() -> dict:
         with _engine.connect() as conn:
             conn.execute(text("SELECT 1"))
     except Exception as exc:  # noqa: BLE001
-        return _component("down", f"unreachable: {type(exc).__name__}", host=settings.postgres_host)
-    return _component("ok", f"reachable in {(time.monotonic() - started) * 1000:.0f} ms", host=settings.postgres_host)
+        return _component("down", f"unreachable: {type(exc).__name__}")
+    return _component("ok", f"reachable in {(time.monotonic() - started) * 1000:.0f} ms")
 
 
 def _database() -> dict:
@@ -339,6 +339,6 @@ async def component_health_async() -> Dict[str, dict]:
         cameras = await camera_service.probe_cameras()
         components["cameras"] = _camera_component(cameras)
     except Exception as exc:  # noqa: BLE001 - a failing probe is itself a finding
-        logger.warning("health probe failed", component="cameras", error=str(exc))
-        components["cameras"] = _component("degraded", f"probe failed: {exc}")
+        logger.warning("health probe failed", component="cameras", error=type(exc).__name__)
+        components["cameras"] = _component("degraded", f"probe failed: {type(exc).__name__}")
     return components

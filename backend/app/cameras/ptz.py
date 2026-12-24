@@ -358,7 +358,7 @@ class PTZOpticsDriver(PTZDriver):
                 self._client.get(f"http://{self._host}:{self._http_port}/"),
                 timeout=1.5,
             )
-        except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, asyncio.TimeoutError) as exc:
             self._http_ok = False
             return {
                 "connected": False,

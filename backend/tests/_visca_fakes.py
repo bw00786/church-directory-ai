@@ -13,6 +13,7 @@ from app.cameras.visca import ViscaOverIPClient
 ACK = bytes([0x90, 0x41, 0xFF])
 COMPLETION = bytes([0x90, 0x51, 0xFF])
 ERROR_NOT_EXECUTABLE = bytes([0x90, 0x60, 0x41, 0xFF])
+ERROR_CANCELLED = bytes([0x90, 0x61, 0x04, 0xFF])  # socket 1, the one ACK names
 
 
 class FakeCamera:
@@ -20,7 +21,8 @@ class FakeCamera:
 
     ``mode`` selects the reply: ``normal`` (ACK then completion after
     ``completion_delay``), ``silent`` (never answers), ``error`` (VISCA error),
-    ``ack_then_drop`` (ACK, then the socket closes). ``ack_delay`` holds the
+    ``ack_then_drop`` (ACK, then the socket closes), ``ack_then_error`` (ACK,
+    then "cancelled" on the same socket). ``ack_delay`` holds the
     ACK back, ``inquiry_silent`` leaves inquiries unanswered, and packets in
     ``inject`` are delivered ahead of the next reply.
     """
@@ -92,6 +94,9 @@ class FakeCamera:
         reader.feed_data(ACK)
         if self.mode == "ack_then_drop":
             self.drop()
+            return
+        if self.mode == "ack_then_error":
+            reader.feed_data(ERROR_CANCELLED)
             return
         if self.completion_delay:
             await asyncio.sleep(self.completion_delay)
