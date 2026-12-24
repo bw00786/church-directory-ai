@@ -1,5 +1,6 @@
 """Test configuration."""
 
+import importlib.util
 import pytest
 import sys
 from pathlib import Path
@@ -8,6 +9,10 @@ import httpx
 
 # Add backend to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
+
+# The EasyWorship agent is standalone: CI runs its tests with pytest and httpx
+# only. Without the backend's dependencies there is no backend state to reset.
+_BACKEND_INSTALLED = importlib.util.find_spec("pydantic_settings") is not None
 
 @pytest.fixture(autouse=True)
 def _block_unmocked_http(monkeypatch):
@@ -31,6 +36,9 @@ def _block_unmocked_http(monkeypatch):
 def _fresh_memory_capability():
 	"""The memory gate is one object for the process: a test that makes the
 	database fail must not leave it closed for the next test."""
+	if not _BACKEND_INSTALLED:
+		yield
+		return
 	from app.memory.capability import memory_capability
 
 	memory_capability.reset()
@@ -43,6 +51,9 @@ def _fresh_director_model():
 	"""The director's model state and token calibration are process-wide: a
 	test that reports a missing model or a dense tokenizer must not change
 	the next test's cycles or prompt budget."""
+	if not _BACKEND_INSTALLED:
+		yield
+		return
 	from app.agents.director_model import director_model_state
 	from app.ai.prompt_builder import token_calibration
 
