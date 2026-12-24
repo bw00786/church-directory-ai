@@ -167,6 +167,11 @@ async def room(monkeypatch):
     room.database = {"status": "ok", "detail": "reachable in 1 ms"}
     monkeypatch.setitem(registry.PROBES, "database", lambda: dict(room.database))
     monkeypatch.setitem(registry.PROBES, "voice", lambda: registry._component("off", "disabled"))
+    # Whether a server address is configured depends on the machine's own
+    # settings; the room has one (the fake above).
+    monkeypatch.setitem(
+        registry.PROBES, "ollama", lambda: registry._component("ok", "configured (static)")
+    )
     memory_capability.note_schema(READY_SCHEMA)
 
     # The director: the real reasoner, queue, policy and action engine.
