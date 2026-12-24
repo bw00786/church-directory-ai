@@ -46,18 +46,36 @@ from app.domain.service_context import ServiceContext
 
 DEFAULT_TRIALS = 30
 SYNTHETIC = (
-    {"channel": 1, "speaker_role": "liturgist", "speaking": True, "confidence": 0.94,
-     "transcript": "Please stand as you are able for the reading of the gospel."},
-    {"channel": 1, "speaker_role": "liturgist", "speaking": False, "confidence": 0.9, "transcript": ""},
-    {"channel": 2, "speaker_role": "pastor", "speaking": True, "confidence": 0.96,
-     "transcript": "Grace and peace to you. This morning we turn to the parable of the sower."},
+    {
+        "channel": 1,
+        "speaker_role": "liturgist",
+        "speaking": True,
+        "confidence": 0.94,
+        "transcript": "Please stand as you are able for the reading of the gospel.",
+    },
+    {
+        "channel": 1,
+        "speaker_role": "liturgist",
+        "speaking": False,
+        "confidence": 0.9,
+        "transcript": "",
+    },
+    {
+        "channel": 2,
+        "speaker_role": "pastor",
+        "speaking": True,
+        "confidence": 0.96,
+        "transcript": "Grace and peace to you. This morning we turn to the parable of the sower.",
+    },
 )
 
 
 def summarize(trials: list[dict[str, Any]]) -> dict[str, Any]:
     """p50/p95 for the cycle and each stage, over the trials that produced a decision."""
     answered = [trial for trial in trials if trial["error"] is None]
-    names = sorted({name for trial in answered for name in trial["timings"] if name != "done_reason"})
+    names = sorted(
+        {name for trial in answered for name in trial["timings"] if name != "done_reason"}
+    )
     stages = {}
     for name in names:
         values = [float(trial["timings"][name]) for trial in answered if name in trial["timings"]]
@@ -71,8 +89,11 @@ def summarize(trials: list[dict[str, Any]]) -> dict[str, Any]:
         "trials": len(trials),
         "answered": len(answered),
         "failures": failures,
-        "latency_ms": {"p50": nearest_rank(totals, 0.5), "p95": nearest_rank(totals, 0.95),
-                       "mean": round(statistics.fmean(totals), 1) if totals else None},
+        "latency_ms": {
+            "p50": nearest_rank(totals, 0.5),
+            "p95": nearest_rank(totals, 0.95),
+            "mean": round(statistics.fmean(totals), 1) if totals else None,
+        },
         "stages": stages,
     }
 
@@ -108,15 +129,20 @@ class ResourceSampler:
         if self._psutil is None:
             return {"measured": False, "note": "install psutil to record CPU and RAM"}
         cpu = self._cpu[1:] or self._cpu  # the first reading has no interval behind it
-        return {"measured": True, "cpu_percent_mean": round(statistics.fmean(cpu), 1) if cpu else None,
-                "cpu_percent_max": max(cpu, default=None), "ram_percent_max": max(self._ram, default=None)}
+        return {
+            "measured": True,
+            "cpu_percent_mean": round(statistics.fmean(cpu), 1) if cpu else None,
+            "cpu_percent_max": max(cpu, default=None),
+            "ram_percent_max": max(self._ram, default=None),
+        }
 
 
 async def model_memory(transport: Optional[httpx.AsyncBaseTransport] = None) -> dict[str, Any]:
     """What the Ollama server says the loaded director model occupies."""
     try:
-        async with httpx.AsyncClient(base_url=ollama_base_url(), timeout=5.0, trust_env=False,
-                                     transport=transport) as client:
+        async with httpx.AsyncClient(
+            base_url=ollama_base_url(), timeout=5.0, trust_env=False, transport=transport
+        ) as client:
             response = await client.get("/api/ps")
             response.raise_for_status()
             loaded = response.json().get("models") or []
@@ -125,7 +151,11 @@ async def model_memory(transport: Optional[httpx.AsyncBaseTransport] = None) -> 
     wanted = director_model_state.model()
     for entry in loaded:
         if wanted in (entry.get("name"), entry.get("model")):
-            return {"measured": True, "size_bytes": entry.get("size"), "size_vram_bytes": entry.get("size_vram")}
+            return {
+                "measured": True,
+                "size_bytes": entry.get("size"),
+                "size_vram_bytes": entry.get("size_vram"),
+            }
     return {"measured": False, "note": "the director model is not loaded on the server"}
 
 
@@ -152,10 +182,15 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
     configuration = director_model_state.effective_config()
     if not args.show_server:
         configuration.pop("server", None)  # reports get passed around; the address stays here
-    report: dict[str, Any] = {"configuration": configuration,
-                              "warm_up": {"state": warm_state, "detail": director_model_state.detail,
-                                          "seconds": director_model_state.warmup_seconds,
-                                          "model_load_seconds": director_model_state.load_seconds}}
+    report: dict[str, Any] = {
+        "configuration": configuration,
+        "warm_up": {
+            "state": warm_state,
+            "detail": director_model_state.detail,
+            "seconds": director_model_state.warmup_seconds,
+            "model_load_seconds": director_model_state.load_seconds,
+        },
+    }
     if warm_state != WARM:
         report["error"] = "the model is not ready; nothing was measured"
         return report
@@ -166,23 +201,43 @@ async def benchmark(args: argparse.Namespace) -> dict[str, Any]:
         trials.append(await run_trial(director, context))
         sampler.sample()
         await asyncio.sleep(args.pause)
-    report.update(summary=summarize(trials), resources=sampler.report(),
-                  model_memory=await model_memory(), trials=trials)
+    report.update(
+        summary=summarize(trials),
+        resources=sampler.report(),
+        model_memory=await model_memory(),
+        trials=trials,
+    )
     return report
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Benchmark the AI director's decision latency (decide-only).")
+    parser = argparse.ArgumentParser(
+        description="Benchmark the AI director's decision latency (decide-only)."
+    )
     parser.add_argument("--trials", type=int, default=DEFAULT_TRIALS)
-    parser.add_argument("--deadline", type=float, help="AI_DIRECTOR_DEADLINE_SECONDS for this run only")
+    parser.add_argument(
+        "--deadline", type=float, help="AI_DIRECTOR_DEADLINE_SECONDS for this run only"
+    )
     parser.add_argument("--pause", type=float, default=0.5, help="seconds between trials")
-    parser.add_argument("--recording", type=Path, help="AudioObservation list, as for replay_service.py")
-    parser.add_argument("--with-memory", action="store_true", help="include read-only memory retrieval")
-    parser.add_argument("--show-server", action="store_true", help="include the Ollama address in the report")
+    parser.add_argument(
+        "--recording", type=Path, help="AudioObservation list, as for replay_service.py"
+    )
+    parser.add_argument(
+        "--with-memory", action="store_true", help="include read-only memory retrieval"
+    )
+    parser.add_argument(
+        "--show-server", action="store_true", help="include the Ollama address in the report"
+    )
     parser.add_argument("--out", type=Path, help="write the full JSON report here")
     args = parser.parse_args(argv)
-    if args.trials < 1 or args.pause < 0 or (args.deadline is not None and not 0 < args.deadline <= 60):
-        parser.error("trials must be at least 1, pause at least 0 and deadline between 0 and 60 seconds")
+    if (
+        args.trials < 1
+        or args.pause < 0
+        or (args.deadline is not None and not 0 < args.deadline <= 60)
+    ):
+        parser.error(
+            "trials must be at least 1, pause at least 0 and deadline between 0 and 60 seconds"
+        )
     return args
 
 

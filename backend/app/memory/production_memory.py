@@ -301,17 +301,22 @@ def build_metadata(*, service_state=None, speaker_role=None, category=None, came
     structured = {k: v for k, v in values.items() if v not in (None, "")}
     if len(structured) == 1 and "category" in structured and not extra:
         return None  # category alone is already a column
-    if extra:
-        for key, value in extra.items():
-            if value is None or key in structured:
-                continue
-            structured[str(key)] = value if isinstance(value, (str, int, float, bool)) else str(value)
+    _merge_extra(structured, extra)
     if "atem_input" in structured:
         try:
             structured["atem_input"] = int(structured["atem_input"])
         except (TypeError, ValueError):
             structured.pop("atem_input")
     return structured or None
+
+
+def _merge_extra(structured: dict[str, Any], extra: dict[str, Any] | None) -> None:
+    """Add caller-supplied keys that are set and not already structured,
+    as JSON scalars (anything else by its text)."""
+    for key, value in (extra or {}).items():
+        if value is None or key in structured:
+            continue
+        structured[str(key)] = value if isinstance(value, (str, int, float, bool)) else str(value)
 
 
 def _observation_to_dict(observation: Any) -> dict[str, Any]:

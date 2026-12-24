@@ -307,31 +307,58 @@ def _fmt_element(prefix: str, element: Optional[dict]) -> str:
     return f"{prefix}: " + "; ".join(parts)
 
 
+def _element_at(elements: list[dict], index: Any, offset: int) -> Optional[dict]:
+    if not isinstance(index, int) or not 0 <= index + offset < len(elements):
+        return None
+    return elements[index + offset]
+
+
+def _explicit_cursor(cursor: dict, elements: list[dict]) -> tuple:
+    """(index, previous, current, next, position line) from the snapshot's
+    own cursor; neighbours it does not name are read from the plan."""
+    index = cursor.get("index")
+    total = cursor.get("total") or len(elements)
+    around = []
+    for key, offset in (("previous", -1), ("current", 0), ("next", 1)):
+        named = cursor.get(key)
+        around.append(named if named is not None else _element_at(elements, index, offset))
+    pos = f"You are at element {index + 1} of {total}." if isinstance(index, int) else "Position in plan: unknown."
+    return index, around[0], around[1], around[2], pos
+
+
+def _inferred_cursor(snapshot: dict, elements: list[dict]) -> tuple:
+    """The same, guessed from the service state when there is no cursor."""
+    state = snapshot.get("service_state")
+    index = next((i for i, e in enumerate(elements) if e.get("state") == state), None)
+    total = len(elements)
+    if index is None:
+        first = elements[0] if elements else None
+        return None, None, None, first, f"Position in plan: not yet matched ({total} planned elements)."
+    previous = elements[index - 1] if index > 0 else None
+    nxt = elements[index + 1] if index + 1 < total else None
+    pos = f"You are at element {index + 1} of {total} (inferred from the service state)."
+    return index, previous, elements[index], nxt, pos
+
+
+def _plan_line(position: int, element: dict, current: bool) -> str:
+    bits = [str(element.get("label") or element.get("id") or "?")]
+    if element.get("state"):
+        bits.append(str(element["state"]))
+    if element.get("camera_role"):
+        bits.append(f"cam={element['camera_role']}")
+    item = element.get("easyworship_item") or element.get("easyworship")
+    if item:
+        bits.append(f"slides={item}")
+    return f"{'>' if current else ' '} {position + 1}. " + " | ".join(bits)
+
+
 def render_plan_cursor(snapshot: dict, plan_elements: Sequence[Any]) -> list[str]:
     cursor = snapshot.get("plan_cursor")
     elements = [_element_summary(e) for e in plan_elements]
     if isinstance(cursor, dict) and cursor:
-        index = cursor.get("index")
-        total = cursor.get("total") or len(elements)
-        current = cursor.get("current")
-        nxt = cursor.get("next")
-        previous = cursor.get("previous")
-        if previous is None and isinstance(index, int) and 0 <= index - 1 < len(elements):
-            previous = elements[index - 1]
-        if current is None and isinstance(index, int) and 0 <= index < len(elements):
-            current = elements[index]
-        if nxt is None and isinstance(index, int) and 0 <= index + 1 < len(elements):
-            nxt = elements[index + 1]
-        pos = f"You are at element {index + 1} of {total}." if isinstance(index, int) else "Position in plan: unknown."
+        index, previous, current, nxt, pos = _explicit_cursor(cursor, elements)
     else:
-        state = snapshot.get("service_state")
-        index = next((i for i, e in enumerate(elements) if e.get("state") == state), None)
-        total = len(elements)
-        previous = elements[index - 1] if index is not None and index > 0 else None
-        current = elements[index] if index is not None else None
-        nxt = elements[index + 1] if index is not None and index + 1 < total else (elements[0] if elements and index is None else None)
-        pos = (f"You are at element {index + 1} of {total} (inferred from the service state)."
-               if index is not None else f"Position in plan: not yet matched ({total} planned elements).")
+        index, previous, current, nxt, pos = _inferred_cursor(snapshot, elements)
     lines = [
         pos,
         _fmt_element("Previous", _element_summary(previous)),
@@ -340,17 +367,9 @@ def render_plan_cursor(snapshot: dict, plan_elements: Sequence[Any]) -> list[str
     ]
     if elements:
         lines.append("Full plan (> marks current):")
-        for i, element in enumerate(elements):
-            marker = ">" if index is not None and i == index else " "
-            bits = [str(element.get("label") or element.get("id") or "?")]
-            if element.get("state"):
-                bits.append(str(element["state"]))
-            if element.get("camera_role"):
-                bits.append(f"cam={element['camera_role']}")
-            item = element.get("easyworship_item") or element.get("easyworship")
-            if item:
-                bits.append(f"slides={item}")
-            lines.append(f"{marker} {i + 1}. " + " | ".join(bits))
+        lines.extend(
+            _plan_line(i, element, index is not None and i == index) for i, element in enumerate(elements)
+        )
     lines.append("The plan is a guide: deviate when the room is clearly doing something else.")
     return lines
 
@@ -374,6 +393,25 @@ def render_on_air(snapshot: dict) -> list[str]:
     return lines
 
 
+def _tri_state(value: Any, yes: str, no: str, unknown: str) -> str:
+    if value:
+        return yes
+    return no if value is False else unknown
+
+
+def _camera_vision_line(key: Any, observation: Any) -> str:
+    obs = observation if isinstance(observation, dict) else {}
+    present = _tri_state(obs.get("person_present"), "person present", "EMPTY (no person)", "person: unknown")
+    roi = _tri_state(obs.get("person_in_roi"), "framed in ROI", "not in ROI", "ROI: unknown")
+    return f"- {key}: {present}; {roi}; frame {obs.get('frame_health') or 'unknown'}"
+
+
+def _camera_vision_lines(cameras: Any) -> list[str]:
+    if not isinstance(cameras, dict) or not cameras:
+        return ["No per-camera detections yet."]
+    return [_camera_vision_line(key, obs) for key, obs in cameras.items()]
+
+
 def render_vision(snapshot: dict) -> list[str]:
     vision = snapshot.get("vision")
     if not isinstance(vision, dict) or not vision:
@@ -382,77 +420,96 @@ def render_vision(snapshot: dict) -> list[str]:
     health = vision.get("program_health")
     if health is not None:
         lines.append(f"Program feed health: {health}")
-    cameras = vision.get("cameras") or {}
-    if isinstance(cameras, dict) and cameras:
-        for key, obs in cameras.items():
-            obs = obs if isinstance(obs, dict) else {}
-            present = obs.get("person_present")
-            in_roi = obs.get("person_in_roi")
-            present_txt = "person present" if present else ("EMPTY (no person)" if present is False else "person: unknown")
-            roi_txt = "framed in ROI" if in_roi else ("not in ROI" if in_roi is False else "ROI: unknown")
-            lines.append(f"- {key}: {present_txt}; {roi_txt}; frame {obs.get('frame_health') or 'unknown'}")
-    else:
-        lines.append("No per-camera detections yet.")
+    lines.extend(_camera_vision_lines(vision.get("cameras")))
     semantic = vision.get("semantic") or {}
     if isinstance(semantic, dict) and semantic:
         lines.append("Semantic cues: " + ", ".join(f"{k}={v}" for k, v in list(semantic.items())[:6]))
-    return lines or ["No vision data."]
+    return lines
+
+
+def _entries_from_lines(context_lines: Iterable[Any], now: datetime) -> list[dict]:
+    return [
+        {
+            "role": getattr(line, "speaker_role", None),
+            "text": getattr(line, "text", ""),
+            "age_seconds": _age_from(getattr(line, "timestamp", None), now),
+            "confidence": None,
+            "is_singing": None,
+        }
+        for line in context_lines or []
+    ]
+
+
+def _entries_from_text(raw: Any) -> list[dict]:
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    entries = []
+    for raw_line in raw.splitlines():
+        role, _, text = raw_line.partition(": ")
+        entries.append({"role": role if text else None, "text": text or raw_line,
+                        "age_seconds": None, "confidence": None, "is_singing": None})
+    return entries
 
 
 def _transcript_entries(snapshot: dict, context_lines: Iterable[Any], now: datetime) -> list[dict]:
     structured = snapshot.get("transcript_recent")
     if isinstance(structured, list):
         return [e for e in structured if isinstance(e, dict)]
-    entries = []
-    for line in context_lines or []:
-        entries.append({
-            "role": getattr(line, "speaker_role", None),
-            "text": getattr(line, "text", ""),
-            "age_seconds": _age_from(getattr(line, "timestamp", None), now),
-            "confidence": None,
-            "is_singing": None,
-        })
-    if entries:
-        return entries
-    raw = snapshot.get("recent_transcript")
-    if isinstance(raw, str) and raw.strip():
-        for raw_line in raw.splitlines():
-            role, _, text = raw_line.partition(": ")
-            entries.append({"role": role if text else None, "text": text or raw_line,
-                            "age_seconds": None, "confidence": None, "is_singing": None})
-    return entries
+    return _entries_from_lines(context_lines, now) or _entries_from_text(snapshot.get("recent_transcript"))
+
+
+def _below_floor(entry: dict, floor: float) -> bool:
+    confidence = entry.get("confidence")
+    if confidence is None:
+        return False
+    try:
+        return float(confidence) < floor
+    except (TypeError, ValueError):
+        return False
+
+
+def _transcript_line(entry: dict) -> str:
+    age = entry.get("age_seconds")
+    age_txt = f"[{float(age):.0f}s ago]" if isinstance(age, (int, float)) else "[age ?]"
+    conf = entry.get("confidence")
+    conf_txt = f" (conf {float(conf):.2f})" if isinstance(conf, (int, float)) else ""
+    sing = " [singing]" if entry.get("is_singing") else ""
+    text = _clip(entry.get("text"), _MAX_TRANSCRIPT_LINE_CHARS)
+    return f"{age_txt} {entry.get('role') or 'unknown'}{conf_txt}{sing}: {text}"
 
 
 def render_transcript(snapshot: dict, context_lines: Iterable[Any], now: datetime, *,
                       floor: float, limit: int = 12) -> tuple[list[str], int]:
     """Returns (lines, dropped_count)."""
     entries = _transcript_entries(snapshot, context_lines, now)
-    kept, dropped = [], 0
-    for entry in entries:
-        confidence = entry.get("confidence")
-        if confidence is not None:
-            try:
-                if float(confidence) < floor:
-                    dropped += 1
-                    continue
-            except (TypeError, ValueError):
-                pass
-        kept.append(entry)
+    kept = [entry for entry in entries if not _below_floor(entry, floor)]
+    dropped = len(entries) - len(kept)
     kept = kept[-limit:]
     if not kept:
         note = f" ({dropped} low-confidence line(s) hidden)" if dropped else ""
         return [f"No recent transcript{note}."], dropped
-    lines = []
-    for entry in kept:
-        age = entry.get("age_seconds")
-        age_txt = f"[{float(age):.0f}s ago]" if isinstance(age, (int, float)) else "[age ?]"
-        conf = entry.get("confidence")
-        conf_txt = f" (conf {float(conf):.2f})" if isinstance(conf, (int, float)) else ""
-        sing = " [singing]" if entry.get("is_singing") else ""
-        lines.append(f"{age_txt} {entry.get('role') or 'unknown'}{conf_txt}{sing}: {_clip(entry.get('text'), _MAX_TRANSCRIPT_LINE_CHARS)}")
+    lines = [_transcript_line(entry) for entry in kept]
     if dropped:
         lines.append(f"({dropped} line(s) below confidence {floor:.2f} hidden)")
     return lines, dropped
+
+
+def _previous_decision_line(previous: Any) -> str:
+    if not isinstance(previous, dict) or not previous:
+        return "Previous decision: none this service."
+    acts = previous.get("actions") or []
+    act_txt = ", ".join(
+        f"{a.get('type')}{'->' + str(a.get('camera_role')) if a.get('camera_role') else ''}"
+        for a in acts if isinstance(a, dict)
+    ) or "none"
+    try:
+        conf = f"{float(previous.get('confidence', 0.0)):.2f}"
+    except (TypeError, ValueError):
+        conf = "?"
+    return (
+        f"Previous decision: {previous.get('decision', '?')} (confidence {conf}); "
+        f"actions: {act_txt}; reason: {str(previous.get('reason') or '').strip()[:160]}"
+    )
 
 
 def render_recent_actions(snapshot: dict) -> list[str]:
@@ -462,23 +519,7 @@ def render_recent_actions(snapshot: dict) -> list[str]:
         lines.extend(f"- {_clip(a, _MAX_ACTION_CHARS)}" for a in list(actions)[-8:])
     else:
         lines.append("- none yet")
-    previous = snapshot.get("previous_decision") or snapshot.get("last_decision")
-    if isinstance(previous, dict) and previous:
-        acts = previous.get("actions") or []
-        act_txt = ", ".join(
-            f"{a.get('type')}{'->' + str(a.get('camera_role')) if a.get('camera_role') else ''}"
-            for a in acts if isinstance(a, dict)
-        ) or "none"
-        try:
-            conf = f"{float(previous.get('confidence', 0.0)):.2f}"
-        except (TypeError, ValueError):
-            conf = "?"
-        lines.append(
-            f"Previous decision: {previous.get('decision', '?')} (confidence {conf}); "
-            f"actions: {act_txt}; reason: {str(previous.get('reason') or '').strip()[:160]}"
-        )
-    else:
-        lines.append("Previous decision: none this service.")
+    lines.append(_previous_decision_line(snapshot.get("previous_decision") or snapshot.get("last_decision")))
     return lines
 
 
@@ -491,24 +532,25 @@ def render_house_rules(house_rules: str, house_style: Sequence[str]) -> list[str
     return lines
 
 
+_MEMORY_TAGS = (("service_state", "state"), ("speaker_role", "speaker"), ("outcome", "outcome"))
+
+
+def _memory_line(item: dict) -> str:
+    meta = item.get("metadata") or {}
+    tags = [str(item.get("service_date") or ""), str(item.get("category") or "")]
+    tags.extend(f"{label}={meta[key]}" for key, label in _MEMORY_TAGS if meta.get(key))
+    sim = item.get("similarity")
+    sim_txt = f" (similarity={float(sim):.2f})" if isinstance(sim, (int, float)) else ""
+    return f"- [{', '.join(t for t in tags if t)}] {_clip(item.get('text'), _MAX_MEMORY_TEXT_CHARS)}{sim_txt}"
+
+
 def render_memory(history: Sequence[dict] | str) -> list[str]:
     if isinstance(history, str):
         return [history]
     if not history:
         return ["None found for this moment."]
     lines = ["Advisory only: past moments can be stale or from a different service. Live signals win."]
-    for item in list(history)[:_MAX_MEMORY_ITEMS]:
-        meta = item.get("metadata") or {}
-        tags = [str(item.get("service_date") or ""), str(item.get("category") or "")]
-        if meta.get("service_state"):
-            tags.append(f"state={meta['service_state']}")
-        if meta.get("speaker_role"):
-            tags.append(f"speaker={meta['speaker_role']}")
-        if meta.get("outcome"):
-            tags.append(f"outcome={meta['outcome']}")
-        sim = item.get("similarity")
-        sim_txt = f" (similarity={float(sim):.2f})" if isinstance(sim, (int, float)) else ""
-        lines.append(f"- [{', '.join(t for t in tags if t)}] {_clip(item.get('text'), _MAX_MEMORY_TEXT_CHARS)}{sim_txt}")
+    lines.extend(_memory_line(item) for item in list(history)[:_MAX_MEMORY_ITEMS])
     return lines
 
 

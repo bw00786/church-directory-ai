@@ -431,11 +431,18 @@ Python 3.11+ environment and PostgreSQL settings loaded. It requires pgvector
 **0.8.0+** to be installed on the server; its extension is named `vector`.
 
 ```bash
-python scripts/migrate_memory_vectors.py
+python -m app.database.cli status      # read-only: what the server offers, what is applied
+python -m app.database.cli migrate     # exit 0 complete, 3 vector part blocked, 1 failed
+python scripts/migrate_memory_vectors.py   # the same migration (kept)
 
 # Explicitly re-embed unlabelled legacy text using the configured provider
 python scripts/migrate_memory_vectors.py --backfill
 ```
+
+On a server without pgvector the relational part is still applied and the
+backend runs with history but without similarity search. Installing
+pgvector, the backup and restore check, the capability states and the
+rollback are in [memory-database.md](memory-database.md).
 
 The migration creates missing application tables, adds nullable
 `embedding_space` to `memory_service_observations`, and creates partial cosine

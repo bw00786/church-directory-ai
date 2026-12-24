@@ -72,6 +72,24 @@ def _model_state():
     return director_model_state
 
 
+def _line_text(line: Any) -> str:
+    return str(getattr(line, "text", None) or (line.get("text") if isinstance(line, dict) else line))
+
+
+def _memory_query(snapshot: dict) -> tuple:
+    """(service state, speaker, search text) for this moment's retrieval."""
+    state = snapshot.get("service_state")
+    speaker = snapshot.get("speaker") if snapshot.get("speaking") else None
+    active = snapshot.get("active_speakers") or []
+    if not speaker and active:
+        speaker = str(active[0])
+    transcript = snapshot.get("recent_transcript") or ""
+    if isinstance(transcript, list):
+        transcript = " ".join(_line_text(line) for line in transcript)
+    query = " ".join(filter(None, [state, speaker, str(transcript)[-400:]])).strip()
+    return state, speaker, query
+
+
 class _NoDecision(Exception):
     """This cycle ends in the no-action fallback, for ``reason``."""
 
@@ -228,6 +246,9 @@ class AIServiceDirector:
         self._last_error = skipped.reason
         self._last_latency_ms = latency
         self._last_timings = cycle.timings()
+        if "inference_ms" in cycle.timer.stages:  # the model was called: say where the time went
+            logger.info("AI Director timing", cycle_id=cycle.id, total_ms=latency, outcome=skipped.error,
+                        **cycle.timings())
         decision = DirectorDecision(decision="continue", confidence=0.0, reason=skipped.reason,
                                     context_version=cycle.version, latency_ms=latency, cycle_id=cycle.id)
         cycle_log.log_model_cycle(cycle.id, {**cycle.inputs, "latency_ms": latency, "timings": cycle.timings()},
@@ -334,11 +355,13 @@ class AIServiceDirector:
                 timeout=deadline,
             )
         except asyncio.TimeoutError:
+            cycle.timer.lap("inference")
             self.latency.add(cycle.timer.total_ms())
             reason = f"inference failed: deadline of {deadline:g}s exceeded"
             api.director_backoff.record_failure(reason)
             raise _NoDecision(reason, error="TimeoutError") from None
         except Exception as exc:
+            cycle.timer.lap("inference")
             reason = f"inference failed: {type(exc).__name__}"
             api.director_backoff.record_failure(reason)
             logger.warning("AI Director inference failed", cycle_id=cycle.id, error_type=type(exc).__name__)
@@ -384,15 +407,7 @@ class AIServiceDirector:
         a network/model."""
         if not settings.ai_director_use_memory_rag:
             return MEMORY_DISABLED
-        state = snapshot.get("service_state")
-        speaker = snapshot.get("speaker") if snapshot.get("speaking") else None
-        active = snapshot.get("active_speakers") or []
-        if not speaker and active:
-            speaker = str(active[0])
-        transcript = snapshot.get("recent_transcript") or ""
-        if isinstance(transcript, list):
-            transcript = " ".join(str(getattr(t, "text", None) or (t.get("text") if isinstance(t, dict) else t)) for t in transcript)
-        query = " ".join(filter(None, [state, speaker, str(transcript)[-400:]])).strip()
+        state, speaker, query = _memory_query(snapshot)
         if not query:
             return "None (no context yet to search on)."
         try:

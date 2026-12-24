@@ -143,8 +143,11 @@ class DirectorModel:
         try:
             await self.inspect()
         except Exception as error:  # noqa: BLE001 - the text can carry the address
-            return self._settle(UNREACHABLE, f"Ollama not answering: {type(error).__name__}",
-                                recheck=RECHECK_UNREACHABLE_SECONDS)
+            return self._settle(
+                UNREACHABLE,
+                f"Ollama not answering: {type(error).__name__}",
+                recheck=RECHECK_UNREACHABLE_SECONDS,
+            )
         logger.info("AI Director effective configuration", **self.effective_config())
         if not self.installed:
             return self._settle(MISSING, _BLOCKING[MISSING], recheck=RECHECK_SECONDS)
@@ -167,8 +170,10 @@ class DirectorModel:
 
         wanted = normal_tag(self.model())
         async with httpx.AsyncClient(
-            base_url=ollama_base_url(), timeout=INSPECT_TIMEOUT_SECONDS,
-            trust_env=False, transport=self._transport,
+            base_url=ollama_base_url(),
+            timeout=INSPECT_TIMEOUT_SECONDS,
+            trust_env=False,
+            transport=self._transport,
         ) as client:
             tags = await client.get("/api/tags")
             tags.raise_for_status()
@@ -180,7 +185,7 @@ class DirectorModel:
             shown.raise_for_status()
             details = shown.json()
         self.model_context = _context_length(details)
-        self.capabilities = [str(item) for item in details.get("capabilities") or []]
+        self.capabilities = _capabilities(details)
 
     async def _warm(self) -> str:
         from app.agents.llm import get_director_llm, invoke_llm
@@ -192,12 +197,18 @@ class DirectorModel:
         limit = float(settings.ai_director_warmup_timeout_seconds)
         try:
             response = await invoke_llm(
-                get_director_llm(), [("system", system_prompt()), ("user", WARMUP_MESSAGE)], timeout=limit
+                get_director_llm(),
+                [("system", system_prompt()), ("user", WARMUP_MESSAGE)],
+                timeout=limit,
             )
         except asyncio.TimeoutError:
-            return self._settle(FAILED, f"warm-up did not finish in {limit:g}s", recheck=RECHECK_SECONDS)
+            return self._settle(
+                FAILED, f"warm-up did not finish in {limit:g}s", recheck=RECHECK_SECONDS
+            )
         except Exception as error:  # noqa: BLE001
-            return self._settle(FAILED, f"warm-up failed: {type(error).__name__}", recheck=RECHECK_SECONDS)
+            return self._settle(
+                FAILED, f"warm-up failed: {type(error).__name__}", recheck=RECHECK_SECONDS
+            )
         self.warmup_seconds = round(self._clock() - started, 2)
         self.load_seconds = response_metadata(response).get("load_ms")
         if self.load_seconds is not None:
@@ -215,8 +226,10 @@ class DirectorModel:
         discovery = ollama_locator.status()
         return {
             "server": mask_url(ollama_base_url()),
-            "server_source": "OLLAMA_BASE_URL" if settings.ollama_base_url.strip() else (
-                discovery.get("source") or "default"
+            "server_source": (
+                "OLLAMA_BASE_URL"
+                if settings.ollama_base_url.strip()
+                else (discovery.get("source") or "default")
             ),
             "model": self.model(),
             "model_source": "AI_DIRECTOR_MODEL" if configured_model else "OLLAMA_FAST_MODEL",
@@ -252,6 +265,13 @@ def _tag_names(payload: Any) -> set[str]:
         if isinstance(entry, dict):
             names.update(str(entry[key]) for key in ("name", "model") if entry.get(key))
     return names
+
+
+def _capabilities(details: Any) -> list[str]:
+    """What the server says the model can do; a short list of short words,
+    whatever a misbehaving server sends."""
+    listed = details.get("capabilities") if isinstance(details, dict) else None
+    return [str(item)[:40] for item in (listed if isinstance(listed, list) else [])[:16]]
 
 
 def _context_length(details: Any) -> Optional[int]:

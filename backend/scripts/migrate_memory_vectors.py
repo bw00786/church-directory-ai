@@ -36,11 +36,25 @@ def backfill(factory=SessionLocal, embedder=text_embedder, batch_size=100):
     return count
 
 
-if __name__ == "__main__":
+def main(argv=None) -> int:
+    """Exit code 0 when the schema is complete, 3 when the relational part
+    was applied and vector search is blocked by the server (pgvector missing,
+    too old or no privilege): nothing is re-embedded then."""
+    from app.database.migrations import MigrationBlocked
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backfill", action="store_true", help="Re-embed unlabelled legacy rows from text; may call the configured provider")
-    args = parser.parse_args()
-    result = {"migration": migrate(_engine)}
+    args = parser.parse_args(argv)
+    try:
+        result = {"migration": migrate(_engine)}
+    except MigrationBlocked as blocked:
+        print(json.dumps({"migration": "blocked", "blocker": blocked.blocker, "detail": str(blocked)}))
+        return 3
     if args.backfill:
         result["backfilled"] = backfill()
     print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

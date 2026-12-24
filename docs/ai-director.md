@@ -59,6 +59,303 @@ metadata/inference check; `GET /health` does not invoke a model. See
 This migration changes neither RAG embeddings nor voice enablement. Optional
 semantic vision stays opt-in, and voice playback stays disabled by default.
 
+## Inference reliability (WO-AI)
+
+Work order WO-CD-2026-12-22, section 11. Nothing in this section was run
+against the production Ollama server; the on-site steps are in
+[the checklist](#on-site-checklist-inference) and are still to be done.
+
+### What the logs showed, and why
+
+| Symptom | Cause |
+| --- | --- |
+| First cycle 34 s, reported as an inference failure | The model was loaded inside the first cycle's 3 s deadline; memory retrieval and the local embedding model's first load ran before the deadline, unbounded |
+| Later cycles about 3.2 s against a 3 s deadline | Measured only as "timeout"; no stage was timed, so it was not visible whether prompt evaluation or generation was slow |
+| Prompt estimate 922–923 tokens over a budget of 908 | With a 4096-token context the system prompt alone is about 2,700 estimated tokens. The over-budget prompt was logged and **sent anyway**; Ollama then drops the start of the prompt, which is where the rules and the output format are |
+| The same failure every cycle | A model tag that is not installed, or a server that is still loading, failed the same way each time |
+
+`LLM_TIMEOUT_SECONDS` (480) is the assistant's HTTP timeout and plays no
+part here. The director's limit is `AI_DIRECTOR_DEADLINE_SECONDS`.
+
+### The model is checked and loaded before the first cycle
+
+[`app/agents/director_model.py`](../backend/app/agents/director_model.py)
+starts in the background before the decision loop:
+
+1. `GET /api/tags` on the configured server: is the director's tag
+   installed? (A name without a tag means `:latest`.)
+2. `POST /api/show`: the model's own context length and capabilities.
+3. One log line, `AI Director effective configuration`, with what will
+   actually be used and where each value came from: server (host and port
+   only), model tag and whether it is `AI_DIRECTOR_MODEL` or
+   `OLLAMA_FAST_MODEL`, configured / model / effective context, output
+   reserve, deadline, keep-alive.
+4. One small request through the director's own client (same model, context
+   size, output schema and keep-alive, so the server does not reload for the
+   real cycles), limited by `AI_DIRECTOR_WARMUP_TIMEOUT_SECONDS` (120), not
+   by the cycle deadline.
+
+| State | Cycles | Next |
+| --- | --- | --- |
+| `checking`, `warming` | return "continue" without calling the model; not a failure | - |
+| `warm` | run | - |
+| `missing` | return "continue"; the model is never called | rechecked every 60 s |
+| `unsuitable` (the tag is not a text-generation model) | return "continue" | rechecked every 60 s |
+| `unreachable` | run, and the circuit breaker handles what follows | rechecked every 15 s |
+| `failed` (warm-up over its limit) | run | warm-up retried after 60 s |
+
+When Ollama is found at a new address the check and the load run again.
+The startup banner is not evidence of which model is in use: read
+`inference.model` in `GET /director/ai/status`, or `GET /health/ollama`.
+
+Ollama must stay reachable from the local machine or LAN only. Do not
+publish port 11434: the API has no authentication.
+
+### The prompt budget is real
+
+```
+budget for the live prompt = effective context
+                           - system prompt (estimated tokens)
+                           - reply reserve (max(512, AI_DIRECTOR_MAX_TOKENS + 128))
+```
+
+- *Effective context* is `OLLAMA_NUM_CTX`, capped by the model's own
+  context length when the server reports one.
+- The token estimate starts at 3.5 characters per token and is corrected by
+  the prompt token count the model reports for prompts it was actually sent.
+  A denser tokenizer is believed at once; a count too small to be the whole
+  prompt is ignored.
+- There is no minimum budget. If the system prompt and the reserve already
+  fill the context, the budget is zero or negative and nothing is sent.
+- When the live prompt is too long it gives things up in this order:
+  retrieved memory (to two items), transcript (to four lines), learned house
+  style, all memory, transcript (to the last line), and only then the tail of
+  the operator's house rules. TIMING, WHO IS SPEAKING, PLAN CURSOR, ON AIR,
+  VISION and RECENT ACTIONS are never trimmed.
+- No single item can crowd out the rest: a transcript line is cut at 400
+  characters, an action entry at 200, a remembered moment at 300, and at
+  most eight remembered moments are rendered.
+- A prompt that still does not fit is **not sent**. The cycle returns
+  "continue" with `prompt rejected: ...`, the rejection is counted, and it is
+  logged once per run of rejections, not every cycle. It is not counted as
+  an Ollama failure.
+
+The output schema is passed to Ollama as a sampling constraint, not as
+prompt text, so it takes no context; what it constrains is covered by the
+reply reserve.
+
+### One cycle
+
+`AIServiceDirector.decide()` does these in order and times each one:
+
+| Stage | Bound | If it does not finish |
+| --- | --- | --- |
+| `context_ms` snapshot of the service context | - | - |
+| `retrieval_ms` memory for the prompt | `AI_DIRECTOR_RETRIEVAL_TIMEOUT_SECONDS` (1) | the cycle goes on without memory; the retrieval is left to finish and no new one starts until it has |
+| `prompt_ms` build and fit the prompt | - | rejected if it cannot fit |
+| `inference_ms` the model call | `AI_DIRECTOR_DEADLINE_SECONDS` (3) | the request is cancelled; "continue"; counted by the circuit breaker |
+| `validation_ms` parse and validate the reply | - | "continue" with the reason |
+
+With them, from the server's own counters: `load_ms` (model load, zero when
+warm), `prompt_eval_ms`, `eval_ms` (generation), `prompt_tokens`,
+`output_tokens`, `tokens_per_second`. The runtime adds `queue_ms` (how long
+the event that asked for the cycle waited) and `action_age_ms` (context read
+to actions routed). One `AI Director timing` log line per cycle that reached
+the model carries all of them.
+
+Rules that hold for every cycle:
+
+- **One decision at a time.** A second call while one is in flight returns
+  "continue" at once. Events that arrive meanwhile are answered by the next
+  cycle, which reads the context as it then is.
+- **A late reply is never used.** Past the deadline the request is cancelled.
+- **A reply cut off at the output limit is invalid**, even if what arrived
+  happens to parse.
+- **An invalid reply moves nothing.** Malformed JSON, a schema violation or
+  an unknown action type all become "continue" with zero confidence and no
+  actions, in every mode.
+- **The circuit breaker is unchanged**: after a failure the model is not
+  called for 1 s, doubling to 30 s with jitter, with one
+  `AI_DIRECTOR_DEGRADED` and one `AI_DIRECTOR_RESTORED` event per outage. A
+  bad *answer* is not an outage and does not open it.
+
+### When a decision is too old to act on
+
+Everything a decision proposes still goes through the proposal queue, the
+dedupe ledger, the policy thresholds, the pacing rules and (in `assisted`
+mode) the operator. Three more rules sit in front of those:
+
+- **Context drift** (unchanged): a decision computed more than
+  `AI_DIRECTOR_MAX_CONTEXT_DRIFT` context versions ago is dropped.
+- **Program changed during the decision**: if the program output changed
+  while the model was deciding (the operator on the panel, the cue engine,
+  anything), a decision that carries actions is dropped. `AI_DECISION_STALE`
+  now has a `reason`: `context_drift` or `program_changed`.
+- **Approval-only when slow**: in `ai_directed` mode the model's actions are
+  queued for the operator instead of executed when this decision took
+  longer than `AI_DIRECTOR_AUTONOMOUS_MAX_LATENCY_SECONDS` (5), or when the
+  95th percentile of the model's last cycles (up to 120, timeouts included,
+  at least 10) is over it. One `AI_DIRECTOR_ADVISORY_ONLY` event is
+  published when that starts and one when it ends. Set the limit to 0 to
+  switch the rule off. The service-end recognizer and the song follower are
+  not affected: they read hard signals, not the model.
+
+A proposal's time-to-live now counts from when its context was read, not
+from when the model answered, so a slow decision's proposal expires sooner.
+
+### Choosing the deadline
+
+Do not raise `AI_DIRECTOR_DEADLINE_SECONDS` because cycles time out. Measure
+first, in rehearsal:
+
+```powershell
+cd backend
+python scripts/benchmark_director.py                  # 30 trials at the current settings
+python scripts/benchmark_director.py --deadline 12    # a provisional 10-15 s advisory deadline
+python scripts/benchmark_director.py --out report.json
+```
+
+[`benchmark_director.py`](../backend/scripts/benchmark_director.py) warms
+the model, then runs `decide()` 30 times on a fixed context and reports
+p50/p95 for the whole cycle and each stage, tokens per second, the model's
+memory as the server reports it (`/api/ps`) and, if `psutil` is installed,
+this machine's CPU and RAM. It is decide-only: it creates no runtime,
+action engine, policy engine or hardware client, so nothing the model
+answers can be acted on. It does keep the model busy, so do not run it
+during a service. The report leaves the server address out unless
+`--show-server` is given.
+
+Reading the result:
+
+- p95 comfortably under the deadline: keep the deadline.
+- `prompt_eval_ms` dominates: the prompt is the cost. A smaller context
+  does not make it faster; fewer prompt tokens do (shorter house rules), and
+  so does a model the machine can run faster.
+- `eval_ms` dominates: generation is the cost. Lower `AI_DIRECTOR_MAX_TOKENS`
+  or use a smaller model via `AI_DIRECTOR_MODEL`. Keep the larger model for
+  the assistant.
+- p95 over about 5 s whatever is tried: the model cannot meet a cue
+  deadline on this machine. A longer deadline (10-15 s) is then acceptable
+  **for advice only**: leave `AI_DIRECTOR_AUTONOMOUS_MAX_LATENCY_SECONDS` at
+  5 and the director will queue what it proposes for approval. Cue-engine
+  and operator control are unaffected.
+
+### Reading it while it runs
+
+`GET /director/ai/status` has two new blocks:
+
+- `inference`: `last_error`, `last_timings`, `latency` (`samples`, `p50_ms`,
+  `p95_ms`), `prompt` (`tokens`, `budget`, `trimmed`, `fits`, `rejected`,
+  `calibration`), `retrieval` (`timed_out`, `skipped_busy`), `in_flight`,
+  `skipped_in_flight`, `backoff`, and `model` (state, effective
+  configuration, capabilities, warm-up and load seconds).
+- `autonomy`: `advisory_only`, `reason`, `max_latency_seconds`.
+
+`last_cycle` gained `stale_reason`, `queue_ms`, `advisory` and
+`action_age_ms`. `GET /health/ready`'s `ai_director` row is `degraded` with
+a fixed sentence while the model is loading, missing or unreachable, while
+the breaker is open, or while the director is approval-only. No model tag,
+address or error text appears there.
+
+### Settings
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `AI_DIRECTOR_WARMUP_ON_STARTUP` | true | check and load the director's model before the first cycle |
+| `AI_DIRECTOR_WARMUP_TIMEOUT_SECONDS` | 120 | limit on that load |
+| `AI_DIRECTOR_RETRIEVAL_TIMEOUT_SECONDS` | 1.0 | limit on memory retrieval inside a cycle |
+| `AI_DIRECTOR_AUTONOMOUS_MAX_LATENCY_SECONDS` | 5.0 | above this (one decision, or the model's p95) actions wait for approval; 0 = off |
+| `AI_DIRECTOR_DEADLINE_SECONDS` | 3.0 | unchanged |
+| `AI_DIRECTOR_MAX_TOKENS` | 320 | unchanged; also sets the reply reserve |
+| `OLLAMA_NUM_CTX` | 16384 | unchanged; now capped by the model's own context for the budget |
+
+### Tests (fake Ollama)
+
+[`tests/test_director_inference.py`](../backend/tests/test_director_inference.py)
+runs the director's real client stack against
+[`tests/_fake_ollama.py`](../backend/tests/_fake_ollama.py), an in-process
+server that can be slow, cold, gone, wrong, or cut off. No socket is opened.
+
+| Id | What is shown |
+| --- | --- |
+| L01 | budget arithmetic with no floor; memory and transcript given up before house rules; one huge item cannot crowd out the prompt; an unfittable prompt is never sent; the model's context caps the budget; the estimate follows the model's reported token count |
+| L02 | a reply past the deadline is cancelled; a server that hangs up or refuses yields "continue" without its address; four concurrent calls make one request; slow retrieval is left behind and never piles up; unavailable memory costs the cycle nothing |
+| L03 | cycles wait for the warm-up, which uses the same request options; a warm-up over its limit is retried later; a missing tag is reported and never called; a new address is checked again; unreachable is a state without the address; the effective configuration names its sources |
+| L04 | malformed, truncated, out-of-range and unknown-action replies move nothing in `ai_directed`; a reply cut off at the output limit is rejected; a decision is dropped when the program changed while it was made; a proposal is as old as its context |
+| L05 | failures open the breaker (no request while open), waits double to the cap, one success closes it, one event each way |
+| L06 | the policy floor still applies; `assisted` queues and `manual` only watches; a slow decision waits for approval and can still be approved; a slow model is approval-only until it is fast again; the limit can be switched off; only the model's actions are held back |
+
+### Migration notes (inference)
+
+- No configuration change is required to start. Defaults keep the 3 s
+  deadline and add the warm-up.
+- **Check `OLLAMA_NUM_CTX` on the production PC.** The logged budget of 908
+  corresponds to a 4096-token context. At that size the live prompt is
+  trimmed hard on every cycle (memory and most of the transcript go first),
+  and it is rejected outright if the model's tokenizer turns out denser than
+  estimated. `inference.prompt` in the status shows `budget`, `trimmed` and
+  `rejected`. A context of 8192 leaves room; what it costs in memory and
+  time on that machine is what the benchmark is for.
+- `AI_DECISION_STALE` payloads have a new `reason` field;
+  `AI_ACTIONS_PENDING_APPROVAL` entries have `advisory` when held back for
+  latency. Existing fields are unchanged.
+- When a decision and the service-end recognizer both propose actions in
+  the same cycle they are now announced as two `AI_ACTIONS_PENDING_APPROVAL`
+  events instead of one.
+
+### Risk and rollback (inference)
+
+- In `ai_directed` mode a model slower than the limit stops acting on its
+  own and asks for approval. That is the intent; if it is not wanted on a
+  given day set `AI_DIRECTOR_AUTONOMOUS_MAX_LATENCY_SECONDS=0`.
+- A prompt that used to be sent over budget is now rejected, so a
+  deployment that was limping along on truncated prompts will see
+  "continue" decisions and `prompt rejected` until the context is enlarged
+  or the house rules shortened. The status says so.
+- `AI_DIRECTOR_WARMUP_ON_STARTUP=false` restores the old start (no check,
+  no load; the first cycle pays for it).
+- Rolling back is deploying the previous version; no stored data or schema
+  is involved.
+
+### On-site checklist (inference)
+
+To be done in rehearsal with the AV operator. Not done as part of this change.
+
+1. On the Ollama machine: `ollama list`. Record the exact tag and compare
+   it with `inference.model.model` in `GET /director/ai/status`.
+2. `GET /health/ollama` answers `ok`; the `ai_director` row of
+   `GET /health/ready` goes from "model warming up" to `ok`.
+3. Find `AI Director effective configuration` in the log; record the
+   context, reserve, deadline and their sources.
+4. Run `python scripts/benchmark_director.py --out report.json` (30 trials).
+   Record p50, p95, tokens per second, model memory, CPU and RAM.
+5. Repeat with `--deadline 12` and compare. Decide the deadline from the
+   p95, as above.
+6. In `assisted` mode, run a rehearsal service. Check `inference.prompt`
+   (`rejected` stays 0), `inference.retrieval` and `inference.latency`.
+7. Stop Ollama for a minute: the panel shows the director degraded, cue and
+   manual control keep working, and it recovers by itself when Ollama is back.
+8. Cut on the ATEM panel while a decision is in flight: no AI action
+   follows it (`stale_reason: program_changed`).
+9. Only after 4-8, and only if the p95 allows it, try `ai_directed` in
+   rehearsal.
+
+### Known limits (inference)
+
+- The token estimate is characters divided by a calibrated ratio, not the
+  model's tokenizer. It errs on the high side and is corrected by the first
+  replies; the first prompt after a restart uses the starting ratio.
+- The latency window forgets nothing until 120 newer cycles have replaced
+  the slow ones (about eight minutes at the default poll interval), so
+  approval-only ends that long after the model becomes fast again.
+- A program change that arrives in the same instant the model answers can
+  be seen too late to make that decision stale; the pacing rule (minimum
+  hold after any program change) still applies to it.
+- Cancelling a request stops this side waiting. Whether the server stops
+  generating at once depends on Ollama.
+- CPU and RAM in the benchmark are this machine's. If Ollama runs on
+  another machine, only the model memory it reports itself is covered.
+
 ## Audio channel mapping (Yamaha MGX16)
 
 Configurable, not hard-coded (`app/config.py`):
@@ -344,7 +641,10 @@ transcript, and includes any results above `AI_DIRECTOR_MEMORY_MIN_SIMILARITY`
 tells the model to prefer live signals over it when they conflict. This is
 retrieval, not training: nothing is fine-tuned, and a retrieval failure (e.g.
 no database) just means the model reasons without history, same as before this
-existed. Config: `AI_DIRECTOR_USE_MEMORY_RAG` (default `true`),
+existed. Retrieval has its own time limit inside a cycle
+(`AI_DIRECTOR_RETRIEVAL_TIMEOUT_SECONDS`), is skipped at no cost while the
+database is not ready (see [memory database](memory-database.md)), and never
+starts loading the local embedding model. Config: `AI_DIRECTOR_USE_MEMORY_RAG` (default `true`),
 `AI_DIRECTOR_MEMORY_RESULTS` (default `5`), `AI_DIRECTOR_MEMORY_MIN_SIMILARITY`
 (default `0.15`). Besides cue and AI history, memory holds the operator's own
 slide advances (`operator_slide_advance`, see
@@ -379,7 +679,9 @@ explicitly re-embedded. A model change does not make existing vectors compatible
 HNSW is approximate, not a guarantee of exact top-K recall.
 
 Run the [additive migration and optional backfill](backend-setup.md#database-migrations)
-before deploying this version. Inspect `GET /api/memory/status` for pgvector,
+before deploying this version; [memory-database.md](memory-database.md) covers
+installing pgvector, the backup and restore check, and what happens while
+the server lacks it. Inspect `GET /api/memory/status` for pgvector,
 index readiness and space counts. Indexed dimensions are 256/768/1024/1536;
 other supported sizes use exact server-side search. pgvector improves query
 execution, not embedding quality; the local deployment still uses hashed vectors.
@@ -453,11 +755,14 @@ decisions from a real recorded Sunday service can be reviewed before trusting
 python scripts/replay_service.py path/to/recording.json
 ```
 
+To measure latency instead of reviewing decisions, use
+[`benchmark_director.py`](#choosing-the-deadline) (also decide-only).
+
 ## API summary
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/director/ai/status` | Mode, `ServiceContext` snapshot, pending actions |
+| GET | `/director/ai/status` | Mode, `ServiceContext` snapshot, pending actions, `inference` (model state, stage timings, p50/p95, prompt budget) and `autonomy` (approval-only and why) |
 | GET/POST | `/director/ai/mode` | View/set `manual`\|`assisted`\|`ai_directed` |
 | POST | `/director/ai/tick` | Manually trigger one decision cycle (testing) |
 | POST | `/director/ai/pending/{i}/approve` | Execute a pending assisted-mode action |
@@ -476,6 +781,7 @@ All hardware is mocked; no live ATEM/PTZ/EasyWorship/mixer required:
 - [`tests/test_service_context.py`](../backend/tests/test_service_context.py) — rolling context memory.
 - [`tests/test_ai_policy.py`](../backend/tests/test_ai_policy.py) — per-category confidence thresholds.
 - [`tests/test_ai_service_director.py`](../backend/tests/test_ai_service_director.py) — LLM response parsing + safe fallback (mocked LLM); retrieved-history inclusion/filtering/failure handling.
+- [`tests/test_director_inference.py`](../backend/tests/test_director_inference.py) — the director against a fake Ollama: prompt budget, deadlines and cancellation, cold start, stale and invalid replies, circuit breaker, approval gate (L01–L06).
 - [`tests/test_embeddings.py`](../backend/tests/test_embeddings.py) — Voyage / nomic / hashed embedding tiering and fallthrough.
 - [`tests/test_action_engine.py`](../backend/tests/test_action_engine.py) — policy-gated dispatch to mocked ATEM/PTZ/EasyWorship.
 - [`tests/test_ai_director_runtime.py`](../backend/tests/test_ai_director_runtime.py) — manual/assisted/ai_directed mode gating.

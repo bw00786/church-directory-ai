@@ -309,22 +309,25 @@ class AIDirectorRuntime:
                 if not isinstance(message, dict):
                     continue
                 event = message.get("event")
-                payload = message.get("payload") or {}
                 try:
-                    self.observe_event(event, payload)
+                    self.observe_event(event, message.get("payload") or {})
                 except Exception:
                     logger.debug("AI Director event observation failed", event=event, exc_info=True)
-                if not settings.ai_director_event_driven or event not in NUDGE_EVENTS:
-                    continue
-                now = time.monotonic()
-                if now - self._last_nudge_at >= settings.ai_director_event_min_interval_seconds:
-                    self._last_nudge_at = now
-                    self.nudge()
+                self._nudge_for(event)
         except asyncio.CancelledError:
             raise
         finally:
             with contextlib.suppress(Exception):
                 await event_bus.unsubscribe(queue)
+
+    def _nudge_for(self, event: Optional[str]) -> None:
+        """Wake the decision loop for a key event, at most once per debounce interval."""
+        if not settings.ai_director_event_driven or event not in NUDGE_EVENTS:
+            return
+        now = time.monotonic()
+        if now - self._last_nudge_at >= settings.ai_director_event_min_interval_seconds:
+            self._last_nudge_at = now
+            self.nudge()
 
     def observe_event(self, event: Optional[str], payload: dict) -> None:
         """Bus events the pacing rules and the recent-effects ledger depend on."""

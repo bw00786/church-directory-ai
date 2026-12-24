@@ -7,6 +7,58 @@ with `git tag vX.Y.Z && git push --tags` to run the release workflow.
 
 ## Unreleased
 
+### Memory database and AI director inference (work order WO-CD-2026-12-22, part 3)
+
+The memory database and the AI director's model each now say what state
+they are in, and the director stops repeating work that cannot succeed. See
+[docs/memory-database.md](docs/memory-database.md) and
+[docs/ai-director.md](docs/ai-director.md#inference-reliability-wo-ai) for the
+design, migration notes, risk and rollback, and the on-site checklists.
+
+- **Migration in two parts.** The relational part (tables, `embedding_space`,
+  `metadata`) no longer depends on pgvector; the vector part checks the
+  server first and, if it cannot run, stops with the reason
+  (`pgvector_not_installed`, `pgvector_no_privilege`, `pgvector_too_old`)
+  without running failing SQL. `python -m app.database.cli migrate` exits 0,
+  3 (blocked) or 1; new read-only `python -m app.database.cli status`.
+- **Memory capability.** `unavailable`, `reachable`, `migration_blocked`,
+  `ready`. Retrieval and writes are gated on it, so a server without
+  pgvector costs a director cycle nothing; the state is re-read with
+  backoff, and one `MEMORY_DEGRADED` / `MEMORY_RESTORED` event marks each
+  change. A write that was not stored is counted and reported as not stored
+  (`POST /api/memory/observations` answers 503); nothing is queued.
+  `GET /api/memory/status` and a `memory` row in `GET /health/ready` report it.
+- **Embedder warm-up.** The text embedder loads at startup off the event
+  loop; director retrieval never starts that load; a failed load is not
+  retried for five minutes. Database connects and similarity searches have
+  time limits.
+- **Director model check and warm-up.** The configured tag is checked
+  against `/api/tags` and `/api/show` and loaded before the first cycle with
+  its own time limit. A missing tag is reported and never called. The
+  effective configuration (model and its source, context, reserve, deadline)
+  is logged once and shown in `GET /director/ai/status`.
+- **Prompt budget.** Effective context less the system prompt and a reply
+  reserve, with a token estimate corrected by the model's own counts.
+  Memory and transcript are trimmed before house rules. **A prompt that
+  still does not fit is no longer sent**; the cycle returns "continue" and
+  says why.
+- **Bounded cycle.** One decision in flight; memory retrieval limited to
+  `AI_DIRECTOR_RETRIEVAL_TIMEOUT_SECONDS`; every stage timed, with the
+  model's load, prompt-evaluation and generation times and tokens per
+  second; a reply cut off at the output limit is invalid; rolling p50/p95.
+- **Too old to act on.** A decision is dropped when the program output
+  changed while it was being made. In `ai_directed` mode the model's actions
+  wait for approval when the decision, or the model's recent p95, is slower
+  than `AI_DIRECTOR_AUTONOMOUS_MAX_LATENCY_SECONDS` (5 s; 0 switches it off).
+  A proposal's time-to-live counts from when its context was read.
+- **Benchmark.** `backend/scripts/benchmark_director.py`: decide-only, 30
+  trials, p50/p95 per stage, token throughput, model memory, CPU and RAM.
+- New settings: `POSTGRES_CONNECT_TIMEOUT_SECONDS`, `MEMORY_SEARCH_TIMEOUT_MS`,
+  `EMBEDDING_WARMUP_ON_STARTUP`, `EMBEDDING_WARMUP_TIMEOUT_SECONDS`,
+  `AI_DIRECTOR_WARMUP_ON_STARTUP`, `AI_DIRECTOR_WARMUP_TIMEOUT_SECONDS`,
+  `AI_DIRECTOR_RETRIEVAL_TIMEOUT_SECONDS`,
+  `AI_DIRECTOR_AUTONOMOUS_MAX_LATENCY_SECONDS`.
+
 ### Transport recovery and diagnostics (work order WO-CD-2026-12-22, part 2)
 
 The control links to the camera, the switcher, the mixer and EasyWorship now

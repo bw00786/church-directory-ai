@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from _fake_ollama import BASE_URL, CONTINUE, CUT_TO_PASTOR, MODEL, FakeOllama
+from _fake_ollama import BASE_URL, CUT_TO_PASTOR, MODEL, FakeOllama
 
 from app.agents import director_model as director_model_module
 from app.agents import llm as llm_module
@@ -50,7 +50,9 @@ def ollama(monkeypatch):
     client = fake.client()
     monkeypatch.setattr(llm_module, "get_director_llm", lambda: client)
     monkeypatch.setattr(llm_module, "ollama_base_url", lambda: BASE_URL)
-    monkeypatch.setattr(llm_module, "director_backoff", llm_module.InferenceBackoff(prefix="AI_DIRECTOR"))
+    monkeypatch.setattr(
+        llm_module, "director_backoff", llm_module.InferenceBackoff(prefix="AI_DIRECTOR")
+    )
     _set(monkeypatch, ollama_fast_model=MODEL, ai_director_model="")
     memory = "app.memory.production_memory.memory_manager."
     monkeypatch.setattr(memory + "retrieve_similar_moments", lambda *a, **k: [])
@@ -106,23 +108,40 @@ def test_l01_budget_is_the_context_less_the_system_prompt_and_the_reply_reserve(
     _set(monkeypatch, ai_director_max_tokens=320)
 
     assert prompt_token_budget(2676, 4096) == 4096 - 2676 - 512
-    assert prompt_token_budget(2676, 2048) < 0, "nothing fits: there is no floor to pretend otherwise"
+    assert (
+        prompt_token_budget(2676, 2048) < 0
+    ), "nothing fits: there is no floor to pretend otherwise"
 
     _set(monkeypatch, ai_director_max_tokens=1000)
-    assert prompt_token_budget(0, 8192) == 8192 - (1000 + 128), "a larger reply needs a larger reserve"
+    assert prompt_token_budget(0, 8192) == 8192 - (
+        1000 + 128
+    ), "a larger reply needs a larger reserve"
 
 
 def test_l01_memory_and_transcript_are_given_up_before_the_house_rules():
-    snapshot = {"service_state": "sermon", "transcript_recent": [
-        {"role": "pastor", "text": f"sentence number {n} of the sermon " * 6, "age_seconds": 60 - n}
-        for n in range(12)
-    ]}
-    history = [{"text": f"remembered moment {n} " * 12, "similarity": 0.9, "metadata": {}} for n in range(5)]
+    snapshot = {
+        "service_state": "sermon",
+        "transcript_recent": [
+            {
+                "role": "pastor",
+                "text": f"sentence number {n} of the sermon " * 6,
+                "age_seconds": 60 - n,
+            }
+            for n in range(12)
+        ],
+    }
+    history = [
+        {"text": f"remembered moment {n} " * 12, "similarity": 0.9, "metadata": {}}
+        for n in range(5)
+    ]
     rules = "Never cut away from the pastor during the benediction.\n" * 4
-    roomy = build_director_prompt(snapshot, history=history, house_rules=rules, token_budget=100_000)
+    roomy = build_director_prompt(
+        snapshot, history=history, house_rules=rules, token_budget=100_000
+    )
 
-    tight = build_director_prompt(snapshot, history=history, house_rules=rules,
-                                  token_budget=roomy.token_estimate - 300)
+    tight = build_director_prompt(
+        snapshot, history=history, house_rules=rules, token_budget=roomy.token_estimate - 300
+    )
 
     assert roomy.fits and roomy.trimmed == []
     assert tight.fits and tight.trimmed[:2] == ["memory", "transcript"]
@@ -140,7 +159,9 @@ def test_l01_one_enormous_item_cannot_crowd_out_the_prompt():
     }
     history = [{"text": "y" * 9000, "similarity": 0.9, "metadata": {}}] * 50
 
-    built = build_director_prompt(snapshot, history=history, house_rules="rule", token_budget=100_000)
+    built = build_director_prompt(
+        snapshot, history=history, house_rules="rule", token_budget=100_000
+    )
 
     assert len(built.sections["RECENT TRANSCRIPT"]) < 600
     assert len(built.sections["RECENT ACTIONS + PREVIOUS DECISION"]) < 400
@@ -156,10 +177,15 @@ async def test_l01_a_prompt_that_cannot_fit_is_never_sent(ollama, monkeypatch):
     second = await director.decide(ServiceContext())
 
     assert first.decision == "continue" and first.confidence == 0.0 and first.actions == []
-    assert first.reason.startswith("prompt rejected") and second.reason.startswith("prompt rejected")
+    assert first.reason.startswith("prompt rejected") and second.reason.startswith(
+        "prompt rejected"
+    )
     assert ollama.chats == 0, "an oversized prompt would be cut from the top by the server"
     assert llm_module.director_backoff.consecutive_failures == 0, "not an Ollama failure"
-    assert director.status()["prompt"]["rejected"] == 2 and director.status()["prompt"]["fits"] is False
+    assert (
+        director.status()["prompt"]["rejected"] == 2
+        and director.status()["prompt"]["fits"] is False
+    )
 
 
 async def test_l01_the_models_own_context_caps_the_budget(ollama, monkeypatch):
@@ -207,9 +233,13 @@ async def test_l02_a_reply_past_the_deadline_is_cancelled_not_awaited(ollama, mo
     assert time.monotonic() - started < 1.0
     assert decision.decision == "continue" and decision.actions == []
     assert "deadline of 0.05s exceeded" in decision.reason
-    assert ollama.cancelled == 1 and ollama.in_flight == 0, "the request was dropped, not left running"
+    assert (
+        ollama.cancelled == 1 and ollama.in_flight == 0
+    ), "the request was dropped, not left running"
     assert llm_module.director_backoff.degraded
-    assert director.latency.status()["samples"] == 1, "a timeout counts towards the measured latency"
+    assert (
+        director.latency.status()["samples"] == 1
+    ), "a timeout counts towards the measured latency"
 
 
 async def test_l02_a_server_that_hangs_up_or_refuses_yields_continue_without_its_address(ollama):
@@ -222,7 +252,11 @@ async def test_l02_a_server_that_hangs_up_or_refuses_yields_continue_without_its
     refused = await director.decide(ServiceContext())
 
     for decision in (dropped, refused):
-        assert decision.decision == "continue" and decision.confidence == 0.0 and decision.actions == []
+        assert (
+            decision.decision == "continue"
+            and decision.confidence == 0.0
+            and decision.actions == []
+        )
         assert decision.reason.startswith("inference failed: ")
         assert "ollama.test" not in decision.reason and "11434" not in decision.reason
 
@@ -261,7 +295,9 @@ async def test_l02_slow_memory_retrieval_is_left_behind_and_never_piles_up(ollam
         time.sleep(0.25)
         return []
 
-    monkeypatch.setattr("app.memory.production_memory.memory_manager.retrieve_similar_moments", slow)
+    monkeypatch.setattr(
+        "app.memory.production_memory.memory_manager.retrieve_similar_moments", slow
+    )
     director = AIServiceDirector()
     context = ServiceContext()
 
@@ -274,7 +310,11 @@ async def test_l02_slow_memory_retrieval_is_left_behind_and_never_piles_up(ollam
     assert first.reason == "ok" and second.reason == "ok", "the cycle goes on without memory"
     assert MEMORY_SLOW in first_prompt and MEMORY_BUSY in second_prompt
     assert len(calls) == 1, "no second retrieval while the first is still running"
-    assert director.status()["retrieval"] == {"timeout_seconds": 0.05, "timed_out": 1, "skipped_busy": 1}
+    assert director.status()["retrieval"] == {
+        "timeout_seconds": 0.05,
+        "timed_out": 1,
+        "skipped_busy": 1,
+    }
     assert director.status()["last_timings"]["retrieval_ms"] < 200
 
 
@@ -285,8 +325,12 @@ async def test_l02_memory_unavailable_costs_the_cycle_nothing(ollama, monkeypatc
     read = Mock()
     gate = MemoryCapability(read_schema=read, clock=Clock())
     gate.note_failure(ConnectionError("refused"), SEARCH)
-    monkeypatch.setattr(production_memory, "memory_manager", production_memory.MemoryManager(capability=gate))
-    monkeypatch.setattr(production_memory, "get_session", Mock(side_effect=AssertionError("database touched")))
+    monkeypatch.setattr(
+        production_memory, "memory_manager", production_memory.MemoryManager(capability=gate)
+    )
+    monkeypatch.setattr(
+        production_memory, "get_session", Mock(side_effect=AssertionError("database touched"))
+    )
     director = AIServiceDirector()
 
     decisions = [await director.decide(ServiceContext()) for _ in range(5)]
@@ -317,7 +361,9 @@ async def test_l03_cycles_wait_for_the_warm_up_and_then_run(ollama, monkeypatch)
     assert state.state == "warm" and state.status()["model_load_seconds"] == 4.2
     assert after.reason == "ok" and ollama.chats == 2, "one warm-up, one decision"
     for same in ("model", "options", "format", "keep_alive"):
-        assert warm_up[same] == ollama.last_chat[same], "or the server reloads the model for the real cycle"
+        assert (
+            warm_up[same] == ollama.last_chat[same]
+        ), "or the server reloads the model for the real cycle"
 
 
 async def test_l03_a_warm_up_over_its_own_limit_is_given_up_and_retried_later(ollama, monkeypatch):
@@ -403,8 +449,15 @@ async def test_l03_an_unreachable_server_is_a_state_without_its_address(ollama, 
     assert registry._director_problem(Mock(advisory_only=False)) == "Ollama not answering"
 
 
-async def test_l03_effective_configuration_says_what_is_used_and_where_it_came_from(ollama, monkeypatch):
-    _set(monkeypatch, ollama_num_ctx=16384, ai_director_deadline_seconds=3.0, ai_director_max_tokens=320)
+async def test_l03_effective_configuration_says_what_is_used_and_where_it_came_from(
+    ollama, monkeypatch
+):
+    _set(
+        monkeypatch,
+        ollama_num_ctx=16384,
+        ai_director_deadline_seconds=3.0,
+        ai_director_max_tokens=320,
+    )
     state = _model_state(monkeypatch, ollama)
     ollama.context_length = 8192
 
@@ -425,14 +478,25 @@ async def test_l03_effective_configuration_says_what_is_used_and_where_it_came_f
 # -- L04 stale and invalid proposals ---------------------------------------------
 
 
-@pytest.mark.parametrize("reply, said", [
-    ("the pastor is speaking, cut to him", "invalid decision"),
-    ('{"decision": "transition", "confidence": 0.9, "reason": "x", "actions": [{"type": "PTZ_SEL', "invalid decision"),
-    ('{"decision": "transition", "confidence": 7, "reason": "x", "actions": []}', "confidence"),
-    ('{"decision": "deviate", "confidence": 0.9, "reason": "x", "actions": [{"type": "FIRE_LASERS"}]}', "FIRE_LASERS"),
-    ("", "invalid decision"),
-])
-async def test_l04_an_invalid_reply_moves_nothing_even_in_ai_directed_mode(rig, ollama, reply, said):
+@pytest.mark.parametrize(
+    "reply, said",
+    [
+        ("the pastor is speaking, cut to him", "invalid decision"),
+        (
+            '{"decision": "transition", "confidence": 0.9, "reason": "x", "actions": [{"type": "PTZ_SEL',
+            "invalid decision",
+        ),
+        ('{"decision": "transition", "confidence": 7, "reason": "x", "actions": []}', "confidence"),
+        (
+            '{"decision": "deviate", "confidence": 0.9, "reason": "x", "actions": [{"type": "FIRE_LASERS"}]}',
+            "FIRE_LASERS",
+        ),
+        ("", "invalid decision"),
+    ],
+)
+async def test_l04_an_invalid_reply_moves_nothing_even_in_ai_directed_mode(
+    rig, ollama, reply, said
+):
     runtime, director, moved = rig
     runtime.set_mode("ai_directed")
     ollama.reply = reply
@@ -456,7 +520,9 @@ async def test_l04_a_reply_cut_off_at_the_output_limit_is_rejected_even_if_it_pa
     assert moved == [] and runtime.pending_actions == []
 
 
-async def test_l04_a_decision_is_dropped_when_the_program_changed_while_it_was_made(rig, ollama, monkeypatch):
+async def test_l04_a_decision_is_dropped_when_the_program_changed_while_it_was_made(
+    rig, ollama, monkeypatch
+):
     runtime, director, moved = rig
     runtime.set_mode("ai_directed")
     published = []
@@ -483,7 +549,9 @@ def test_l04_a_proposal_is_as_old_as_the_context_it_was_computed_from(monkeypatc
     _set(monkeypatch, ai_director_pending_ttl_seconds=90.0)
     clock = Clock()
     queue = ProposalQueue(now=clock)
-    action = DirectorAction(type=DirectorActionType.PTZ_SELECT_ROLE, target="pastor", confidence=0.9)
+    action = DirectorAction(
+        type=DirectorActionType.PTZ_SELECT_ROLE, target="pastor", confidence=0.9
+    )
 
     proposal = queue.submit(action, "ai_director", age_seconds=12.0).proposal
 
@@ -560,7 +628,9 @@ async def test_l06_assisted_mode_queues_and_manual_mode_only_watches(rig):
     assert moved == [] and len(runtime.pending_actions) == 1
 
 
-async def test_l06_a_slow_decision_waits_for_approval_even_in_ai_directed_mode(rig, ollama, monkeypatch):
+async def test_l06_a_slow_decision_waits_for_approval_even_in_ai_directed_mode(
+    rig, ollama, monkeypatch
+):
     runtime, director, moved = rig
     runtime.set_mode("ai_directed")
     _set(monkeypatch, ai_director_autonomous_max_latency_seconds=0.05)
@@ -580,7 +650,9 @@ async def test_l06_a_slow_decision_waits_for_approval_even_in_ai_directed_mode(r
     assert result["executed"] is True and moved == ["pastor"], "the operator can still take it"
 
 
-async def test_l06_a_model_that_has_been_slow_is_approval_only_until_it_is_fast_again(rig, monkeypatch):
+async def test_l06_a_model_that_has_been_slow_is_approval_only_until_it_is_fast_again(
+    rig, monkeypatch
+):
     runtime, director, moved = rig
     runtime.set_mode("ai_directed")
     _set(monkeypatch, ai_director_autonomous_max_latency_seconds=5.0)
@@ -602,7 +674,9 @@ async def test_l06_a_model_that_has_been_slow_is_approval_only_until_it_is_fast_
     await runtime.tick()
 
     assert moved == ["pastor"] and not runtime.advisory_only
-    switched = [e["payload"]["active"] for e in published if e["event"] == "AI_DIRECTOR_ADVISORY_ONLY"]
+    switched = [
+        e["payload"]["active"] for e in published if e["event"] == "AI_DIRECTOR_ADVISORY_ONLY"
+    ]
     assert switched == [True, False]
 
 
@@ -622,14 +696,20 @@ async def test_l06_the_limit_can_be_switched_off_and_does_not_touch_assisted_mod
     assert moved == ["pastor"]
 
 
-async def test_l06_only_the_models_actions_are_held_back_not_the_service_end_recognizer(rig, monkeypatch):
+async def test_l06_only_the_models_actions_are_held_back_not_the_service_end_recognizer(
+    rig, monkeypatch
+):
     runtime, director, moved = rig
     runtime.set_mode("ai_directed")
     for _ in range(20):
         director.latency.add(9000)
-    end = DirectorAction(type=DirectorActionType.SERVICE_STATE_CHANGE, target="post_service", confidence=0.99)
-    monkeypatch.setattr("app.director.ai_director_runtime.service_end_recognizer.evaluate",
-                        lambda: Mock(actions=[end]))
+    end = DirectorAction(
+        type=DirectorActionType.SERVICE_STATE_CHANGE, target="post_service", confidence=0.99
+    )
+    monkeypatch.setattr(
+        "app.director.ai_director_runtime.service_end_recognizer.evaluate",
+        lambda: Mock(actions=[end]),
+    )
     routed = []
 
     async def route(actions, source=None, *, advisory=None, age_seconds=0.0):
@@ -660,7 +740,11 @@ async def test_every_stage_of_a_cycle_is_timed(rig, ollama):
     timings = director.status()["last_timings"]
     for stage in ("context_ms", "retrieval_ms", "prompt_ms", "inference_ms", "validation_ms"):
         assert timings[stage] >= 0
-    assert timings["load_ms"] == 2500.0 and timings["prompt_eval_ms"] == 400.0 and timings["eval_ms"] == 800.0
+    assert (
+        timings["load_ms"] == 2500.0
+        and timings["prompt_eval_ms"] == 400.0
+        and timings["eval_ms"] == 800.0
+    )
     assert timings["prompt_tokens"] == 3200 and timings["tokens_per_second"] == 50.0
     cycle = runtime.status()["last_cycle"]
     assert cycle["queue_ms"] is not None and cycle["action_age_ms"] >= 0
@@ -680,8 +764,15 @@ def test_latency_percentiles_use_the_nearest_rank():
 
 def test_reply_metadata_ignores_what_is_missing_or_malformed():
     assert response_metadata(object()) == {}
-    reply = Mock(response_metadata={"load_duration": "soon", "eval_count": True, "prompt_eval_count": 0,
-                                    "eval_duration": 2_000_000_000, "done_reason": "stop"})
+    reply = Mock(
+        response_metadata={
+            "load_duration": "soon",
+            "eval_count": True,
+            "prompt_eval_count": 0,
+            "eval_duration": 2_000_000_000,
+            "done_reason": "stop",
+        }
+    )
 
     assert response_metadata(reply) == {"eval_ms": 2000.0, "done_reason": "stop"}
 
@@ -691,12 +782,17 @@ def test_the_readiness_row_names_no_model_address_or_error(monkeypatch):
 
     state = DirectorModel()
     monkeypatch.setattr(director_model_module, "director_model_state", state)
-    monkeypatch.setattr(llm_module, "director_backoff", llm_module.InferenceBackoff(prefix="AI_DIRECTOR"))
+    monkeypatch.setattr(
+        llm_module, "director_backoff", llm_module.InferenceBackoff(prefix="AI_DIRECTOR")
+    )
     runtime = Mock(advisory_only=False)
     assert registry._director_problem(runtime) == ""
 
     state.state, state.detail = "missing", f"{MODEL} at {BASE_URL}"
-    assert registry._director_problem(runtime) == "configured model is not installed on the Ollama server"
+    assert (
+        registry._director_problem(runtime)
+        == "configured model is not installed on the Ollama server"
+    )
 
     state.state = "warm"
     llm_module.director_backoff.record_failure("inference failed: ConnectError")
@@ -720,21 +816,43 @@ async def test_benchmark_measures_decide_only_and_reports_percentiles(ollama, mo
     monkeypatch.setattr(bench, "model_memory", lambda: real_model_memory(ollama.transport))
     ollama.reply, ollama.load_ms, ollama.prompt_tokens = CUT_TO_PASTOR, 1800, 3100
     # The run changes these two for itself; put them back afterwards.
-    _set(monkeypatch, ai_director_deadline_seconds=settings.ai_director_deadline_seconds,
-         ai_director_use_memory_rag=settings.ai_director_use_memory_rag)
+    _set(
+        monkeypatch,
+        ai_director_deadline_seconds=settings.ai_director_deadline_seconds,
+        ai_director_use_memory_rag=settings.ai_director_use_memory_rag,
+    )
 
-    report = await bench.benchmark(bench.parse_args(["--trials", "6", "--pause", "0", "--deadline", "12"]))
+    report = await bench.benchmark(
+        bench.parse_args(["--trials", "6", "--pause", "0", "--deadline", "12"])
+    )
 
     summary = report["summary"]
-    assert report["warm_up"]["state"] == "warm" and summary["answered"] == 6 and summary["failures"] == {}
+    assert (
+        report["warm_up"]["state"] == "warm"
+        and summary["answered"] == 6
+        and summary["failures"] == {}
+    )
     assert summary["latency_ms"]["p50"] <= summary["latency_ms"]["p95"]
     assert summary["stages"]["tokens_per_second"]["p50"] == 50.0
-    assert report["configuration"]["deadline_seconds"] == 12 and "server" not in report["configuration"]
-    assert report["model_memory"] == {"measured": True, "size_bytes": 6_000_000_000,
-                                      "size_vram_bytes": 5_500_000_000}
+    assert (
+        report["configuration"]["deadline_seconds"] == 12
+        and "server" not in report["configuration"]
+    )
+    assert report["model_memory"] == {
+        "measured": True,
+        "size_bytes": 6_000_000_000,
+        "size_vram_bytes": 5_500_000_000,
+    }
     assert all(trial["actions"] == 1 for trial in report["trials"]), "proposed, and that is all"
     source = Path(bench.__file__).read_text(encoding="utf-8")
-    for package in ("app.director", "app.policy", "app.cameras", "app.atem", "app.easyworship", "app.mixer"):
+    for package in (
+        "app.director",
+        "app.policy",
+        "app.cameras",
+        "app.atem",
+        "app.easyworship",
+        "app.mixer",
+    ):
         assert package not in source, "the benchmark has no way to act on a decision"
 
 
@@ -755,11 +873,18 @@ async def test_benchmark_measures_nothing_when_the_model_is_not_ready(ollama, mo
 def test_benchmark_summary_counts_failures_apart_from_the_percentiles():
     from scripts import benchmark_director as bench
 
-    trials = [{"latency_ms": ms, "error": None, "timings": {"inference_ms": ms - 10}} for ms in (100, 200, 300)]
-    trials.append({"latency_ms": 3000, "error": "inference failed: deadline of 3s exceeded", "timings": {}})
+    trials = [
+        {"latency_ms": ms, "error": None, "timings": {"inference_ms": ms - 10}}
+        for ms in (100, 200, 300)
+    ]
+    trials.append(
+        {"latency_ms": 3000, "error": "inference failed: deadline of 3s exceeded", "timings": {}}
+    )
 
     summary = bench.summarize(trials)
 
-    assert summary["answered"] == 3 and summary["failures"] == {"inference failed: deadline of 3s exceeded": 1}
+    assert summary["answered"] == 3 and summary["failures"] == {
+        "inference failed: deadline of 3s exceeded": 1
+    }
     assert summary["latency_ms"] == {"p50": 200.0, "p95": 300.0, "mean": 200.0}
     assert summary["stages"]["inference_ms"] == {"p50": 190.0, "p95": 290.0}

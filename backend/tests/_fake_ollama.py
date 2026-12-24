@@ -26,8 +26,13 @@ CUT_TO_PASTOR = (
 
 
 class FakeOllama:
-    def __init__(self, *, tags: tuple[str, ...] = (MODEL,), context_length: int = 32768,
-                 capabilities: tuple[str, ...] = ("completion",)) -> None:
+    def __init__(
+        self,
+        *,
+        tags: tuple[str, ...] = (MODEL,),
+        context_length: int = 32768,
+        capabilities: tuple[str, ...] = ("completion",),
+    ) -> None:
         self.tags = list(tags)
         self.context_length = context_length
         self.capabilities = list(capabilities)
@@ -54,16 +59,34 @@ class FakeOllama:
         if self.down:
             raise httpx.ConnectError("connection refused", request=request)
         if path == "/api/tags":
-            return httpx.Response(200, json={"models": [{"name": tag, "model": tag} for tag in self.tags]})
+            return httpx.Response(
+                200, json={"models": [{"name": tag, "model": tag} for tag in self.tags]}
+            )
         if path == "/api/show":
-            return httpx.Response(200, json={
-                "capabilities": self.capabilities,
-                "model_info": {"general.architecture": "fake", "fake.context_length": self.context_length},
-            })
+            return httpx.Response(
+                200,
+                json={
+                    "capabilities": self.capabilities,
+                    "model_info": {
+                        "general.architecture": "fake",
+                        "fake.context_length": self.context_length,
+                    },
+                },
+            )
         if path == "/api/ps":
-            return httpx.Response(200, json={"models": [
-                {"name": MODEL, "model": MODEL, "size": 6_000_000_000, "size_vram": 5_500_000_000}
-            ]})
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {
+                            "name": MODEL,
+                            "model": MODEL,
+                            "size": 6_000_000_000,
+                            "size_vram": 5_500_000_000,
+                        }
+                    ]
+                },
+            )
         if path == "/api/chat":
             return await self._chat(request)
         return httpx.Response(404)
@@ -78,7 +101,9 @@ class FakeOllama:
                 await asyncio.sleep(self.delay)
             if self.drop_chat:
                 raise httpx.ReadError("connection reset", request=request)
-            return httpx.Response(200, content=self._stream(), headers={"content-type": "application/x-ndjson"})
+            return httpx.Response(
+                200, content=self._stream(), headers={"content-type": "application/x-ndjson"}
+            )
         except asyncio.CancelledError:
             self.cancelled += 1
             raise
@@ -87,10 +112,13 @@ class FakeOllama:
 
     def _stream(self) -> bytes:
         final: dict[str, Any] = {
-            "model": MODEL, "created_at": "2026-01-01T00:00:00Z", "done": True,
+            "model": MODEL,
+            "created_at": "2026-01-01T00:00:00Z",
+            "done": True,
             "message": {"role": "assistant", "content": self.reply},
             "done_reason": self.done_reason,
-            "eval_count": self.output_tokens, "eval_duration": 800_000_000,
+            "eval_count": self.output_tokens,
+            "eval_duration": 800_000_000,
             "prompt_eval_duration": 400_000_000,
         }
         if self.load_ms:
@@ -105,9 +133,13 @@ class FakeOllama:
         from app.config import settings
 
         return ChatOllama(
-            model=MODEL, base_url=BASE_URL, temperature=0.0,
-            num_predict=settings.ai_director_max_tokens, num_ctx=settings.ollama_num_ctx,
-            keep_alive=settings.ollama_keep_alive, format=director_decision_json_schema(),
+            model=MODEL,
+            base_url=BASE_URL,
+            temperature=0.0,
+            num_predict=settings.ai_director_max_tokens,
+            num_ctx=settings.ollama_num_ctx,
+            keep_alive=settings.ollama_keep_alive,
+            format=director_decision_json_schema(),
             client_kwargs={"timeout": 30, "trust_env": False, "transport": self.transport},
         )
 

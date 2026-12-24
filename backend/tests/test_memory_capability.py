@@ -223,6 +223,20 @@ def test_cli_migrate_says_what_is_blocked_and_exits_3(monkeypatch, capsys):
     assert "relational schema applied" in out and "pgvector_not_installed" in out
 
 
+def test_d01_the_older_migration_script_reports_blocked_and_embeds_nothing(monkeypatch, capsys):
+    from scripts import migrate_memory_vectors as script
+
+    def blocked(engine):
+        raise migrations.MigrationBlocked("pgvector_not_installed")
+
+    monkeypatch.setattr(script, "migrate", blocked)
+    monkeypatch.setattr(script, "backfill", Mock(side_effect=AssertionError("re-embedded")))
+
+    assert script.main(["--backfill"]) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert report["migration"] == "blocked" and report["blocker"] == "pgvector_not_installed"
+
+
 def test_cli_migrate_failure_shows_the_servers_line_not_the_statement(monkeypatch, capsys):
     class Failure(Exception):
         orig = Exception(
@@ -609,3 +623,26 @@ async def test_warm_up_can_be_turned_off(monkeypatch):
     await job.start()
 
     assert job.state == "not_started" and job._task is None
+
+
+# -- the API never answers 200 for a write that did not happen ----------------------
+
+
+def test_recording_an_observation_that_was_not_stored_is_a_503_not_a_200():
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import memory as memory_api
+    from app.dependencies import get_memory_manager
+
+    answers = [None, {"id": "1", "category": "note", "text": "kept"}]
+    api = FastAPI()
+    api.include_router(memory_api.router)
+    api.dependency_overrides[get_memory_manager] = lambda: Mock(record_observation=lambda *a: answers.pop(0))
+    http = TestClient(api)
+
+    dropped = http.post("/api/memory/observations", json={"category": "note", "text": "lost"})
+    stored = http.post("/api/memory/observations", json={"category": "note", "text": "kept"})
+
+    assert dropped.status_code == 503 and "not stored" in dropped.json()["detail"]
+    assert stored.status_code == 200 and stored.json()["text"] == "kept"

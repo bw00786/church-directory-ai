@@ -184,35 +184,37 @@ class OllamaLocator:
         found.append(("localhost", "127.0.0.1"))
         return found
 
+    async def _check(self, source: str, hosts: List[str], tried: set, answering: list) -> Optional[Tuple[str, str]]:
+        """The first of ``hosts`` (not tried before) whose Ollama has the
+        configured model. One that answers without it is noted in
+        ``answering`` as a fallback."""
+        for host in hosts:
+            if host in tried:
+                continue
+            tried.add(host)
+            models = await self._probe(host)
+            if models is None:
+                continue
+            if has_model(models, settings.ollama_model):
+                return host, source
+            answering.append((host, source))
+        return None
+
     async def _search(self) -> Optional[Tuple[str, str]]:
-        fallback: Optional[Tuple[str, str]] = None
         tried: set = set()
-
-        async def check(source: str, hosts: List[str]) -> Optional[Tuple[str, str]]:
-            nonlocal fallback
-            for host in hosts:
-                if host in tried:
-                    continue
-                tried.add(host)
-                models = await self._probe(host)
-                if models is None:
-                    continue
-                if has_model(models, settings.ollama_model):
-                    return host, source
-                fallback = fallback or (host, source)
-            return None
-
+        answering: list = []
         for source, host in self._candidates():
-            if hit := await check(source, [host]):
+            if hit := await self._check(source, [host], tried, answering):
                 return hit
         # A stale EASYWORSHIP_REMOTE_HOST shouldn't stop us finding the PC's new address.
         mdns_host = await self._mdns()
-        if mdns_host and (hit := await check("easyworship_mdns", [mdns_host])):
+        if mdns_host and (hit := await self._check("easyworship_mdns", [mdns_host], tried, answering)):
             return hit
         if settings.ollama_discovery_scan:
-            if hit := await check("scan", await self._scan(scan_subnets(), set(tried))):
+            scanned = await self._scan(scan_subnets(), set(tried))
+            if hit := await self._check("scan", scanned, tried, answering):
                 return hit
-        return fallback
+        return answering[0] if answering else None
 
     async def resolve(self, *, force: bool = False) -> Optional[str]:
         """Return the Ollama host, searching the network when the cached one doesn't answer."""
