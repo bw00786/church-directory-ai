@@ -54,6 +54,8 @@ NUDGE_EVENTS = {
     "PERCEPTION_RESTORED",
 }
 
+_AUDIO_EVENTS = ("AUDIO_STARTED", "AUDIO_STOPPED", "AUDIO_UNAVAILABLE")
+
 # Base confidence thresholds per category (the policy engine enforces these as a
 # floor; AdaptiveConfidence may only tighten above them).
 _BASE_THRESHOLDS = {
@@ -294,10 +296,16 @@ class AIDirectorRuntime:
                 # The app (cue engine, operator API, or us) changed program:
                 # a second AI program change within the dedupe window is a duplicate.
                 self.queue.note_program_change()
-        elif event in ("AUDIO_STARTED", "AUDIO_STOPPED"):
+        elif event in _AUDIO_EVENTS:
             role = str(payload.get("speaker_role") or payload.get("role") or "").lower()
             if role:
-                self._engine().note_audio(role, event == "AUDIO_STARTED")
+                self._note_audio(event, role)
+
+    def _note_audio(self, event: str, role: str) -> None:
+        if event == "AUDIO_UNAVAILABLE":
+            self._engine().forget_audio(role)
+        else:
+            self._engine().note_audio(role, event == "AUDIO_STARTED")
 
     async def _follower_listener(self) -> None:
         """Follow slides line by line as transcripts arrive, not on the slower AI tick."""
@@ -469,6 +477,7 @@ class AIDirectorRuntime:
         # state stays in sync; only the resulting actions honor the mode gate.
         new_lines = self._drain_new_transcript()
         service_end_recognizer.observe_state(service_context.state)
+        service_end_recognizer.observe_audio(service_context.speaking_roles)
         for line in new_lines:
             service_end_recognizer.observe_transcript(line)
 

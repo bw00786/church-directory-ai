@@ -171,7 +171,13 @@ function NetworkStep({ status, draft, set, discover }: StepProps) {
           onClick={() =>
             runEw(async () => {
               const r = await discover('easyworship')
-              if (r.found && typeof r.found === 'object') set('EASYWORSHIP_REMOTE_HOST', r.found.host)
+              if (r.found && typeof r.found === 'object') {
+                // Host and port together work without mDNS; the name lets the
+                // app follow this server if DHCP gives the PC a new address.
+                set('EASYWORSHIP_REMOTE_HOST', r.found.host)
+                set('EASYWORSHIP_REMOTE_PORT', String(r.found.port))
+                set('EASYWORSHIP_REMOTE_SERVER_NAME', r.found.name)
+              }
               return { ok: Boolean(r.found), text: r.detail }
             })
           }
@@ -181,6 +187,7 @@ function NetworkStep({ status, draft, set, discover }: StepProps) {
         <ProbeResult probe={ew} />
       </Stack>
       <Field label="EASYWORSHIP_REMOTE_HOST" k="EASYWORSHIP_REMOTE_HOST" draft={draft} set={set} placeholder={itemValue(status, 'easyworship')} />
+      <Field label="EASYWORSHIP_REMOTE_PORT" k="EASYWORSHIP_REMOTE_PORT" draft={draft} set={set} placeholder="from discovery" helper="With host and port both set, EasyWorship is reached without mDNS" />
 
       <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap', alignItems: 'center' }}>
         <Button

@@ -7,6 +7,63 @@ with `git tag vX.Y.Z && git push --tags` to run the release workflow.
 
 ## Unreleased
 
+### Transport recovery and diagnostics (work order WO-CD-2026-12-22, part 2)
+
+The control links to the camera, the switcher, the mixer and EasyWorship now
+tell "reachable" from "working", and "failed" from "sent but not confirmed".
+See [docs/transport-recovery.md](docs/transport-recovery.md) for the design,
+the migration notes, risk and rollback, and the on-site checklist.
+
+- **PTZ / VISCA.** A link is `ready` only after the camera answers a
+  read-only position inquiry; connecting no longer sends a stop. Replies are
+  matched to their command, and stale or malformed ones are discarded and
+  counted. Commands report `completed`, `accepted`, `uncertain`, `refused`,
+  `no_ack` or `not_sent`; a command the camera acknowledged is never repeated
+  over HTTP-CGI. Stop preempts a waiting command and is sent on both paths if
+  unconfirmed; the joystick dead-man stays armed until a stop is confirmed.
+  **A rejected Digest login is no longer retried as Basic.**
+- **ATEM.** The bridge answering is not the switcher being connected:
+  `connected`, `hardware_disconnected`, `bridge_unreachable`, `mock`. A 200
+  from `/connect` is checked against `/status`. After the session is lost no
+  remembered program, preview or tally is served as current
+  (`GET /atem/status` answers 503 with the reason). The resolver uses an
+  exact MAC when configured, a lone maker's-prefix match at low confidence,
+  and chooses nothing when several devices match. The simulated switcher is
+  labelled `MOCK` in the API and the panel. New `GET /atem/session`.
+- **Mixer and USB audio.** A channel with no fresh meter or PCM is
+  `unknown`, not silent: it cannot end a song, advance a cue or end the
+  service, and AI cuts are held while the on-air role has no audio. The meter
+  feed reconnects with a 2-30 s jittered backoff and one alert per outage. The
+  USB device is matched by name and host API and must carry the mapped
+  channels; the default microphone is never opened in its place; a stalled
+  stream is reopened, and the audio device list is re-read only when the
+  desk is not listed and no other audio stream would be closed by it.
+- **EasyWorship.** A pinned host is never replaced by another machine; mDNS
+  fills in only what was left unpinned, and can refresh a pinned port only
+  from the pinned machine's own advertisement. A server with the configured
+  name advertised elsewhere is reported, not followed. Several advertised
+  servers with nothing to choose between them: none is used. Pairing requests
+  back off, across reconnects too, and are not sent on each dropped command.
+  The link uses TCP keepalive. Commands report
+  `confirmed`, `sent`, `not_sent`, `uncertain`, `suppressed` or `failed`;
+  nothing is sent late after a reconnect; an unconfirmed next/previous is not
+  sent again until EasyWorship reports its position. REST: 503 not sent, 409
+  held, 502 otherwise. The wizard's Discover saves host, port and server name.
+- **Readiness.** New down-state wording for `atem`, `easyworship` and
+  `mixer`. The public `/health/ready` no longer includes each camera's
+  address, the database host, the Ollama URL, or the text of a failing
+  probe's exception.
+- **New settings:** `CAMERA_1_VISCA_FRAMING`, `CAMERA_1_HTTP_AUTH`,
+  `MGX_USB_HOST_API`, `EASYWORSHIP_REPEAT_GUARD_SECONDS`. New rig camera
+  field: `visca_framing`.
+- **Check before deploying:** a camera that only accepts Basic needs
+  `CAMERA_1_HTTP_AUTH=basic`; speaker-identity capture needs
+  `AUDIO_CAPTURE_DEVICE`; two Blackmagic devices on the ATEM subnets need
+  `ATEM_RESOLVE_MAC`; two EasyWorship servers need
+  `EASYWORSHIP_REMOTE_SERVER_NAME`.
+- **Not yet verified on hardware:** every on-site check in the checklist is
+  pending with the AV operator.
+
 ### Camera vision capture (work order WO-CD-2026-12-22, part 1)
 
 Follows the December 22 diagnostics, in which Camera 1 gave the vision layer

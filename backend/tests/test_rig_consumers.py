@@ -170,6 +170,9 @@ def test_register_from_profile_default_matches_camera_1_block(monkeypatch):
         "name": settings.camera_1_name,
         "visca_port": settings.camera_1_visca_port,
         "visca_udp": True,
+        # Unchanged defaults: Sony-header UDP frames, Digest login for the CGI.
+        "visca_framing": "sony",
+        "http_auth": "digest",
     }
 
 

@@ -342,7 +342,9 @@ def test_mock_mode_never_stale():
     assert svc.status()["mock"] is True and svc.status()["stale"] is False
 
 
-async def test_wait_for_song_end_sees_silence_after_feed_drop(monkeypatch):
+async def test_wait_for_song_end_is_not_ended_by_a_feed_drop(monkeypatch):
+    """M02: a feed that stops sending is unknown, not silent. This used to
+    return True ("stale meters read as silence") and advance the cue."""
     import app.mixer.service as mixer
 
     clock = _frozen_clock(monkeypatch)
@@ -357,4 +359,5 @@ async def test_wait_for_song_end_sees_silence_after_feed_drop(monkeypatch):
 
     monkeypatch.setattr(mixer.asyncio, "sleep", tick)
     ok = await svc.wait_for_song_end([1], hold_seconds=1.0, max_wait_seconds=10.0)
-    assert ok is True  # stale meters read as silence -> song end detected
+    assert ok is False
+    assert svc.channel_state(1) == "unknown"

@@ -285,9 +285,10 @@ not guarantees.
 
 ## Not covered here
 
-Left for the later parts of the work order: the PTZ driver's fallback from
-Digest to Basic on a 401 (`backend/app/cameras/ptz.py`), VISCA, ATEM, mixer
-and EasyWorship recovery, the database migration, director inference, the
-setup wizard's device list and effective-configuration view, and moving the
-camera to the new subnet. Camera 1 is still on the old subnet and reachable
+VISCA, ATEM, mixer and EasyWorship recovery, and the PTZ driver's former
+fallback from Digest to Basic on a 401, are in
+[transport-recovery.md](transport-recovery.md). Left for the later parts of
+the work order: the database migration, director inference, the setup
+wizard's device list and effective-configuration view, and moving the camera
+to the new subnet. Camera 1 is still on the old subnet and reachable
 only while the production PC keeps its temporary address there.

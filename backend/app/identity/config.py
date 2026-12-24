@@ -55,7 +55,9 @@ class IdentitySettings(BaseSettings):
     # a line-in/USB interface. Disabled by default since it requires that
     # hardware hookup and a `sounddevice`-compatible input device.
     enable_audio_capture: bool = False
-    audio_capture_device: str | None = None  # sounddevice name/index; None = system default
+    # sounddevice name/index. Required when capture is enabled: with None the
+    # capture does not start (the system default microphone is never opened).
+    audio_capture_device: str | None = None
     audio_capture_sample_rate: int = 16000
     audio_capture_window_seconds: float = 2.0
     audio_capture_channel_name: str = "room_mic"

@@ -307,3 +307,240 @@ async def test_single_drain_thread_posts_frames_to_loop(monkeypatch):
     # Subscribers run on the loop thread, not on the drain thread.
     assert threads == {threading.current_thread().name}
     assert cap.status()["blocks_dispatched"] == 3
+
+
+# --- M03: the USB device is missing, wrong, or comes back ----------------------
+
+
+class HostApiSd(FakeSd):
+    """FakeSd whose devices belong to named host APIs, as on Windows."""
+
+    HOST_APIS = ["MME", "Windows WASAPI", "ASIO"]
+
+    def query_hostapis(self, index):
+        return {"name": self.HOST_APIS[index]}
+
+
+def _desk(name="Yamaha MGX16", inputs=16, hostapi=1):
+    return {"name": name, "max_input_channels": inputs, "hostapi": hostapi, "default_samplerate": 48000}
+
+
+LAPTOP_MIC = {"name": "Microphone Array (Realtek)", "max_input_channels": 2, "hostapi": 0}
+SPEAKERS = {"name": "Yamaha MGX16 Out", "max_input_channels": 0, "hostapi": 1}
+
+
+def _warnings(monkeypatch):
+    lines = []
+    monkeypatch.setattr(uc.logger, "warning", lambda message, **fields: lines.append((message, fields)))
+    return lines
+
+
+def test_m03_missing_desk_is_an_error_not_the_default_microphone(monkeypatch):
+    cap = _capture(monkeypatch, HostApiSd([LAPTOP_MIC]))
+    cap.device_name, cap.device_index = "MGX", None
+    with pytest.raises(UsbCaptureError, match="no input device matching name 'MGX'"):
+        cap._resolve_device()
+
+
+def test_m03_empty_device_name_never_matches_everything(monkeypatch):
+    """'' is a substring of every name: it used to select the first input device."""
+    cap = _capture(monkeypatch, HostApiSd([LAPTOP_MIC, _desk()]))
+    cap.device_name, cap.device_index = "", None
+    with pytest.raises(UsbCaptureError, match="default microphone is never used"):
+        cap._resolve_device()
+
+
+def test_m03_index_that_does_not_exist_is_refused(monkeypatch):
+    cap = _capture(monkeypatch, HostApiSd([LAPTOP_MIC]))
+    cap.device_index = 7
+    with pytest.raises(UsbCaptureError, match="no audio device at MGX_USB_DEVICE_INDEX=7"):
+        cap._resolve_device()
+
+
+def test_m03_output_only_device_is_refused(monkeypatch):
+    cap = _capture(monkeypatch, HostApiSd([SPEAKERS, _desk()]))
+    cap.device_index = 0
+    with pytest.raises(UsbCaptureError, match="has no inputs"):
+        cap._resolve_device()
+    cap.device_index, cap.device_name = None, "MGX"
+    assert cap._resolve_device() == 1, "the name match skips the output-only twin"
+
+
+def test_m03_index_pointing_at_another_device_is_flagged(monkeypatch):
+    lines = _warnings(monkeypatch)
+    cap = _capture(monkeypatch, HostApiSd([LAPTOP_MIC, _desk()]))
+    cap.device_name, cap.device_index = "MGX", 0  # indexes moved after a replug
+    assert cap._resolve_device() == 0, "the explicit index is still the operator's choice"
+    assert len(lines) == 1 and lines[0][1]["device"] == LAPTOP_MIC["name"]
+
+
+def test_m03_duplicate_names_pick_the_one_that_carries_the_channel_map(monkeypatch):
+    lines = _warnings(monkeypatch)
+    devices = [_desk(inputs=2, hostapi=0), _desk(inputs=16, hostapi=1), _desk(inputs=16, hostapi=2)]
+    cap = _capture(monkeypatch, HostApiSd(devices))
+    cap.device_name, cap.device_index = "MGX", None
+    cap._max_channel = 8
+
+    assert cap._resolve_device() == 1, "not the 2-channel MME entry that is listed first"
+    listed = lines[0][1]["candidates"]
+    assert [c["host_api"] for c in listed] == ["MME", "Windows WASAPI", "ASIO"]
+    assert lines[0][1]["chosen"] == 1
+
+
+def test_m03_host_api_setting_pins_one_of_the_duplicates(monkeypatch):
+    lines = _warnings(monkeypatch)
+    devices = [_desk(inputs=2, hostapi=0), _desk(inputs=16, hostapi=1), _desk(inputs=16, hostapi=2)]
+    cap = _capture(monkeypatch, HostApiSd(devices))
+    cap.device_name, cap.device_index, cap.host_api = "MGX", None, "asio"
+    assert cap._resolve_device() == 2
+    assert lines == [], "one match: nothing ambiguous to report"
+
+    cap.host_api = "CoreAudio"
+    with pytest.raises(UsbCaptureError, match="on host API 'CoreAudio'"):
+        cap._resolve_device()
+
+
+def test_m03_sample_rate_the_device_refuses_is_an_error(monkeypatch):
+    cap = _capture(monkeypatch, HostApiSd([_desk()], ok_rates=(44100,)))
+    cap.configured_rate = 96000
+    with pytest.raises(UsbCaptureError, match="no usable sample rate"):
+        cap._negotiate_rate(0, {"default_samplerate": 48000})
+
+
+async def test_m03_unplugged_device_is_stalled_and_restart_reopens_it(monkeypatch):
+    fake = HostApiSd([_desk()])
+    refreshed = []
+    fake._terminate = lambda: refreshed.append("terminate")
+    fake._initialize = lambda: refreshed.append("initialize")
+    cap = _capture(monkeypatch, fake)
+    cap.device_name, cap.device_index, cap.stall_seconds = "MGX", None, 0.05
+
+    assert await cap.start() is True
+    assert cap.stalled is False, "it has only just started"
+    await asyncio.sleep(0.08)
+    assert cap.stalled is True, "no frame on any role channel: the device has gone"
+    assert cap.status()["stalled"] is True
+
+    assert await cap.restart() is True
+    assert refreshed == [], "a device that is still listed is simply reopened"
+    assert cap.stalled is False
+    assert cap.status()["device_opened"] == "Yamaha MGX16"
+
+    fake._devices = [LAPTOP_MIC]  # still unplugged at the next attempt
+    with pytest.raises(UsbCaptureError):
+        await cap.restart()
+    assert refreshed == ["terminate", "initialize"], "not listed: PortAudio re-reads its devices"
+    assert cap.running is False
+    await cap.stop()
+
+
+async def test_m03_a_desk_plugged_in_after_startup_is_found_by_relisting(monkeypatch):
+    fake = HostApiSd([LAPTOP_MIC])
+    fake._terminate = lambda: None
+    fake._initialize = lambda: setattr(fake, "_devices", [_desk()])  # now it is listed
+    cap = _capture(monkeypatch, fake)
+    cap.device_name, cap.device_index = "MGX", None
+
+    assert await cap.restart() is True
+    assert cap.status()["device_opened"] == "Yamaha MGX16"
+    await cap.stop()
+
+
+@pytest.mark.parametrize("holder", ["identity", "headset"])
+async def test_m03_the_device_list_is_not_reread_under_another_stream(monkeypatch, holder):
+    """Re-reading the list closes every PortAudio stream in the process: it
+    would cut identity capture, or a prompt in the operator's headset."""
+    import sys
+
+    fake = HostApiSd([LAPTOP_MIC])
+    refreshed = []
+    fake._terminate = lambda: refreshed.append("terminate")
+    fake._initialize = lambda: refreshed.append("initialize")
+    cap = _capture(monkeypatch, fake)
+    cap.device_name, cap.device_index = "MGX", None
+    identity = SimpleNamespace(audio_capture_service=SimpleNamespace(running=holder == "identity"))
+    playback = SimpleNamespace(stream=object() if holder == "headset" else None)
+    monkeypatch.setitem(sys.modules, "app.identity.audio_capture", identity)
+    monkeypatch.setitem(
+        sys.modules, "app.voice.service", SimpleNamespace(_service=SimpleNamespace(playback=playback))
+    )
+
+    for _ in range(2):
+        with pytest.raises(UsbCaptureError):
+            await cap.restart()
+
+    assert refreshed == []
+    assert cap.running is False
+
+
+async def test_m03_observer_reopens_with_a_growing_delay(monkeypatch):
+    import app.audio.audio_observer as ao
+
+    clock = {"t": 100.0}
+    monkeypatch.setattr(ao.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(ao.settings, "mgx_usb_enabled", True)
+    attempts = []
+
+    async def restart():
+        attempts.append(clock["t"])
+        raise UsbCaptureError("no input device matching name 'MGX'")
+
+    capture = SimpleNamespace(
+        stalled=True, restart=restart, healthy=lambda channel: False, status=lambda: {"available": True}
+    )
+    monkeypatch.setattr(uc, "usb_capture", capture)
+    observer = ao.AudioObserver()
+    observer._usb_active = True
+
+    for _ in range(400):  # 100 s of 0.25 s polls
+        await observer._recover_usb()
+        clock["t"] += 0.25
+
+    assert [round(t - 100.0) for t in attempts] == [0, 5, 15, 35, 75], "5, 10, 20, 40 s apart"
+    assert observer._usb_active is False
+    assert observer.perception_status()["usb_reopen_attempts"] == 5
+
+    async def reopened():
+        return True
+
+    capture.restart = reopened
+    clock["t"] += 60.0
+    await observer._recover_usb()
+    assert observer._usb_active is True
+    capture.stalled, capture.healthy = False, lambda channel: True
+    await observer._recover_usb()
+    assert observer._usb_retry_delay == ao.USB_RECOVER_INITIAL_SECONDS, "frames again: start over"
+
+
+async def test_m03_identity_capture_never_opens_the_default_microphone(monkeypatch):
+    import app.identity.audio_capture as capture_module
+
+    opened = []
+
+    class Sd:
+        class InputStream:  # noqa: N801
+            def __init__(self, **kwargs):
+                opened.append(kwargs)
+
+            def start(self):
+                pass
+
+            def stop(self):
+                pass
+
+            def close(self):
+                pass
+
+    monkeypatch.setattr(capture_module, "sd", Sd)
+    service = capture_module.AudioCaptureService()
+    service.enabled = True
+    for unset in (None, "", "  "):
+        service.device = unset
+        await service.start()
+        assert service.running is False
+    assert opened == [], "no device named: nothing is opened"
+
+    service.device = "Yamaha MGX16"
+    await service.start()
+    assert service.running is True and opened[0]["device"] == "Yamaha MGX16"
+    await service.stop()

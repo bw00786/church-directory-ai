@@ -5,6 +5,7 @@ from .models import AttentionInput
 
 WARNINGS = {
     "EASYWORSHIP_UNCONFIRMED": "slide_unconfirmed",
+    "EASYWORSHIP_COMMAND_FAILED": "execution_failure",
     "EASYWORSHIP_SLIDE_STUCK": "slide_unconfirmed",
     "EASYWORSHIP_SLIDE_MISMATCH": "state_mismatch",
     "SLIDE_VERIFY_HALT": "state_mismatch",

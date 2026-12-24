@@ -2,159 +2,15 @@
 state-confirmed navigation, against a fake EasyWorship TCP server."""
 
 import asyncio
-import json
-from typing import Optional
 
 import pytest
+from _easyworship_fakes import FakeEasyWorship
+from _easyworship_fakes import make_driver as _driver
 
 from app.config import settings
 from app.easyworship.keys import parse_key_sequence
 from app.easyworship.remote_protocol import EWState, RemoteProtocolDriver
 from app.easyworship.service import EasyWorshipService
-
-
-class FakeEasyWorship:
-    """Minimal stand-in for EasyWorship's remote-control server.
-
-    Speaks \\r\\n-delimited JSON, pairs on ``connect``, tracks pres_no/slide_no
-    and pushes a ``status`` after every navigation command (unless
-    ``push_status`` is False, to simulate a command that never took effect).
-    """
-
-    def __init__(
-        self,
-        *,
-        pair: bool = True,
-        push_status: bool = True,
-        slides_per_item: int = 3,
-        report_positions: bool = True,
-    ):
-        self.pair = pair
-        self.push_status = push_status
-        self.slides_per_item = slides_per_item
-        self.report_positions = report_positions  # False: pres_no/slide_no always 0, as the real server does
-        self.pres_no = 1
-        self.slide_no = 1
-        self.logo = False
-        self.black = False
-        self.clear = False
-        self.requestrev = 100
-        self.received: list[dict] = []
-        self.connections = 0
-        self._server: Optional[asyncio.AbstractServer] = None
-        self._writers: list[asyncio.StreamWriter] = []
-
-    async def start(self) -> None:
-        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
-
-    @property
-    def port(self) -> int:
-        assert self._server is not None
-        return self._server.sockets[0].getsockname()[1]
-
-    async def stop(self) -> None:
-        for w in self._writers:
-            w.close()
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-
-    async def drop_clients(self) -> None:
-        for w in self._writers:
-            w.close()
-            try:
-                await w.wait_closed()
-            except Exception:
-                pass
-        self._writers.clear()
-
-    def _status(self) -> dict:
-        self.requestrev += 1
-        return {
-            "action": "status",
-            "logo": self.logo,
-            "black": self.black,
-            "clear": self.clear,
-            "rectype": 1,
-            "pres_rowid": 1000 + self.pres_no,
-            "slide_rowid": 5000 + self.slide_no,
-            "pres_no": self.pres_no if self.report_positions else 0,
-            "slide_no": self.slide_no if self.report_positions else 0,
-            "schedulerev": "7",
-            "liverev": str(self.requestrev),
-            "imagehash": "abc",
-            "permissions": 1,
-            "requestrev": str(self.requestrev),
-        }
-
-    async def _send(self, writer: asyncio.StreamWriter, payload: dict) -> None:
-        writer.write((json.dumps(payload) + "\r\n").encode("latin-1"))
-        await writer.drain()
-
-    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        self.connections += 1
-        self._writers.append(writer)
-        try:
-            while True:
-                raw = await reader.readuntil(b"\r\n")
-                msg = json.loads(raw.decode("latin-1"))
-                self.received.append(msg)
-                action = msg.get("action", "")
-                changed = False
-                if action == "connect":
-                    if self.pair:
-                        await self._send(writer, {"action": "paired", "requestrev": str(self.requestrev)})
-                        await self._send(writer, self._status())
-                    else:
-                        await self._send(writer, {"action": "notPaired", "requestrev": str(self.requestrev)})
-                    continue
-                if action == "heartbeat":
-                    continue
-                if action == "nextSlide":
-                    if self.slide_no < self.slides_per_item:
-                        self.slide_no += 1
-                        changed = True
-                elif action == "prevSlide":
-                    if self.slide_no > 1:
-                        self.slide_no -= 1
-                        changed = True
-                elif action == "nextSchedule":
-                    self.pres_no += 1
-                elif action == "prevSchedule":
-                    self.pres_no = max(1, self.pres_no - 1)
-                elif action.startswith("gotoSchedule "):
-                    self.pres_no = int(action.split()[1])
-                elif action.startswith("gotoSlide "):
-                    self.slide_no = int(action.split()[1])
-                    changed = True
-                elif action == "gotoStartPresentation":
-                    self.slide_no = 1
-                    changed = True
-                elif action == "status":
-                    self.logo = bool(msg.get("logo"))
-                    self.black = bool(msg.get("black"))
-                    self.clear = bool(msg.get("clear"))
-                    changed = True
-                if changed and self.push_status:
-                    await self._send(writer, self._status())
-        except (asyncio.IncompleteReadError, ConnectionError):
-            pass
-        finally:
-            writer.close()
-
-
-def _driver(server: FakeEasyWorship, **kwargs) -> RemoteProtocolDriver:
-    return RemoteProtocolDriver(
-        "127.0.0.1",
-        server.port,
-        device_name="pytest",
-        uid="00000000-0000-0000-0000-000000000001",
-        connect_timeout=2.0,
-        pair_timeout=2.0,
-        discovery_seconds=0,
-        backoff=(0.05,),
-        **kwargs,
-    )
 
 
 @pytest.fixture
@@ -479,14 +335,17 @@ def test_state_as_dict_roundtrip():
 async def test_discovered_address_is_rediscovered_after_connect_failure(monkeypatch):
     import app.easyworship.remote_protocol as rp
 
-    found = iter([("127.0.0.1", 1, "Old lease"), ("127.0.0.1", 2, "New lease")])
+    found = iter(
+        [[rp.EWServer("127.0.0.1", 1, "Old lease")], [rp.EWServer("127.0.0.1", 2, "New lease")]]
+    )
 
-    async def discover(timeout, server_name=None):
+    async def discover(timeout, settle=0.0):
         return next(found)
 
-    monkeypatch.setattr(rp, "discover_easyworship", discover)
+    monkeypatch.setattr(rp, "discover_servers", discover)
+    monkeypatch.setattr(settings, "easyworship_remote_host", None)
+    monkeypatch.setattr(settings, "easyworship_remote_port", None)
     driver = RemoteProtocolDriver(uid="u", discovery_seconds=1, connect_timeout=0.5)
-    driver.host = driver.port = None
     assert await driver._open_once() is False  # nothing listens on port 1
     assert driver.host is None and driver.port is None
     assert await driver._resolve_address() is True
@@ -495,3 +354,4 @@ async def test_discovered_address_is_rediscovered_after_connect_failure(monkeypa
     configured = RemoteProtocolDriver("127.0.0.1", 1, uid="u", discovery_seconds=0, connect_timeout=0.5)
     assert await configured._open_once() is False
     assert configured.host == "127.0.0.1"  # configured addresses are kept
+    assert configured.port == 1

@@ -123,7 +123,7 @@ def test_speaker_derives_from_speaking_roles_not_last_polled_channel():
     assert snap["speaker"] == "liturgist"
     assert snap["speaking"] is True
     assert snap["speaking_roles"]["congregation"]["speaking"] is False
-    assert snap["speaking_roles"]["pastor"] == {"speaking": True, "since": 100.0, "last_spoke_at": 100.0, "is_singing": None}
+    assert snap["speaking_roles"]["pastor"] == {"speaking": True, "since": 100.0, "last_spoke_at": 100.0, "is_singing": None, "available": True}
 
 
 def test_speaker_falls_back_to_last_role_that_spoke_when_silent():

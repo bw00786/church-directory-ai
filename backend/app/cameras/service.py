@@ -178,15 +178,25 @@ class CameraService:
         event_bus.publish({"event": "CAMERA_CONNECTION_FAILED",
                            "payload": {"camera_id": camera_id}})
 
-    async def _command(self, camera_id: int, action: str, command: Awaitable[bool]) -> bool:
+    async def _command(
+        self, camera_id: int, action: str, command: Awaitable[bool], driver=None
+    ) -> bool:
+        """Run one driver command; publish TOOL_EXECUTION_FAILED when it fails.
+
+        With ``driver`` given, a command the camera accepted and then lost
+        track of is marked ``"outcome": "uncertain"`` in the event: it was not
+        sent again, so the operator has to look at the camera.
+        """
         ok = False
         try:
             ok = await command
             return ok
         finally:
             if not ok:
-                event_bus.publish({"event": "TOOL_EXECUTION_FAILED",
-                                   "payload": {"camera_id": camera_id, "action": action}})
+                payload = {"camera_id": camera_id, "action": action}
+                if _left_uncertain(driver):
+                    payload["outcome"] = "uncertain"
+                event_bus.publish({"event": "TOOL_EXECUTION_FAILED", "payload": payload})
 
     def register_camera(
         self,
@@ -198,6 +208,8 @@ class CameraService:
         name: str | None = None,
         visca_port: int = 1240,
         visca_udp: bool = False,
+        visca_framing: str = "sony",
+        http_auth: str = "digest",
     ) -> None:
         """Register a camera with network details.
 
@@ -212,6 +224,8 @@ class CameraService:
             "name": name or f"Camera {camera_id}",
             "visca_port": visca_port,
             "visca_udp": visca_udp,
+            "visca_framing": visca_framing,
+            "http_auth": http_auth,
         }
         logger.info("Camera registered", camera_id=camera_id, host=host, visca_port=visca_port)
 
@@ -309,7 +323,13 @@ class CameraService:
         driver = PTZOpticsDriver(
             visca_port=meta.get("visca_port", 1240),
             use_udp=meta.get("visca_udp", False),
+            udp_framing=meta.get("visca_framing", "sony"),
+            auth_scheme=meta.get("http_auth", "digest"),
         )
+        previous = self._drivers.get(camera_id)
+        if previous is not None:
+            # Two drivers on one camera would each run a reconnect loop.
+            await previous.disconnect()
         self._drivers[camera_id] = driver
         self._connection_status.pop(camera_id, None)
         try:
@@ -379,9 +399,14 @@ class CameraService:
             logger.warning("No driver for camera", camera_id=camera_id)
             self._connection_failed(camera_id)
             return False
-        ok = await self._command(camera_id, "camera_move_to_preset", driver.move_to_preset(preset_id))
+        ok = await self._command(
+            camera_id, "camera_move_to_preset", driver.move_to_preset(preset_id), driver
+        )
         if ok:
             self._current_preset[camera_id] = preset_id
+        elif _left_uncertain(driver):
+            # The camera may be anywhere between the old shot and the new one.
+            self._current_preset.pop(camera_id, None)
         return ok
 
     def get_current_preset(self, camera_id: int) -> int | None:
@@ -414,7 +439,9 @@ class CameraService:
             logger.warning("No driver for camera", camera_id=camera_id)
             self._connection_failed(camera_id)
             return False
-        return await self._command(camera_id, "camera_save_preset", driver.save_preset(preset_id))
+        return await self._command(
+            camera_id, "camera_save_preset", driver.save_preset(preset_id), driver
+        )
 
     async def drive_camera(
         self,
@@ -497,21 +524,16 @@ def register_from_profile(service: "CameraService", profile=None, *, connect: bo
     unchanged. Cameras without a host are skipped (same as an unset
     CAMERA_1_HOST); ``driver: mock`` cameras are registered but never dialled.
     """
-    import asyncio
-
     if profile is None:
         from app.rig import rig
 
         profile = rig()
     registered: List[int] = []
     for camera in profile.cameras:
-        host = camera.host
-        if not host:
-            if camera.driver == "mock":
-                host = "mock"
-            else:
-                logger.info("Camera has no host; not registered", camera_id=camera.id, name=camera.name)
-                continue
+        host = _registration_host(camera)
+        if host is None:
+            logger.info("Camera has no host; not registered", camera_id=camera.id, name=camera.name)
+            continue
         service.register_camera(
             camera.id,
             host,
@@ -521,16 +543,35 @@ def register_from_profile(service: "CameraService", profile=None, *, connect: bo
             name=camera.name,
             visca_port=camera.visca_port,
             visca_udp=camera.visca_udp,
+            visca_framing=camera.visca_framing,
+            http_auth=camera.snapshot_auth,
         )
         registered.append(camera.id)
         if connect and camera.driver != "mock":
-            try:
-                asyncio.get_running_loop().create_task(service.connect_camera(camera.id))
-            except RuntimeError:
-                logger.warning("No running event loop; camera not connected", camera_id=camera.id)
-            except Exception:
-                logger.exception("Failed to start camera connect task", camera_id=camera.id)
+            _connect_in_background(service, camera.id)
     return registered
+
+
+def _left_uncertain(driver) -> bool:
+    """The driver's last preset command was accepted by the camera and then lost."""
+    last_result = getattr(driver, "last_result", None)
+    return callable(last_result) and last_result() == "uncertain"
+
+
+def _registration_host(camera) -> Optional[str]:
+    """Host to register a profile camera under; None means leave it out."""
+    if camera.host:
+        return camera.host
+    return "mock" if camera.driver == "mock" else None
+
+
+def _connect_in_background(service: "CameraService", camera_id: int) -> None:
+    try:
+        asyncio.get_running_loop().create_task(service.connect_camera(camera_id))
+    except RuntimeError:
+        logger.warning("No running event loop; camera not connected", camera_id=camera_id)
+    except Exception:
+        logger.exception("Failed to start camera connect task", camera_id=camera_id)
 
 
 # Module-level singleton for dependency injection and startup wiring

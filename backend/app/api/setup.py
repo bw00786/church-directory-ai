@@ -35,7 +35,8 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset(
     {
         "ATEM_IP", "ATEM_RESOLVE_SUBNETS",
         "CAMERA_1_HOST", "CAMERA_1_USERNAME", "CAMERA_1_PASSWORD", "CAMERA_1_VISCA_PORT", "CAMERA_1_VISCA_UDP",
-        "EASYWORSHIP_REMOTE_HOST", "OLLAMA_BASE_URL",
+        "EASYWORSHIP_REMOTE_HOST", "EASYWORSHIP_REMOTE_PORT", "EASYWORSHIP_REMOTE_SERVER_NAME",
+        "OLLAMA_BASE_URL",
         "MGX_USB_DEVICE_NAME", "MGX_USB_ENABLED",
         "SLIDE_VERIFY_DEVICE", "API_HOST",
     }
@@ -338,17 +339,36 @@ async def _test_atem(_: TestRequest) -> dict:
     return {"ok": bool(connected), "detail": health.get("detail", ""), "mock": bool(getattr(service, "mock", False))}
 
 
+async def _visca_answers(host: str, port: int, use_udp: bool) -> bool:
+    """One read-only pan/tilt inquiry: does a camera answer it over VISCA?"""
+    from app.cameras.visca import ViscaOverIPClient
+
+    client = ViscaOverIPClient(
+        host,
+        port,
+        use_udp=use_udp,
+        udp_framing=settings.camera_1_visca_framing,
+        connect_timeout=_timeout(),
+    )
+    try:
+        return await client.connect() and await client.verify()
+    finally:
+        await client.close()
+
+
 async def _test_camera(req: TestRequest) -> dict:
+    """An open port is not a camera, and a UDP port never refuses: ask the
+    camera where it is pointing (which moves nothing) and see if it answers."""
     host = req.host or settings.camera_1_host
     if not host:
         return {"ok": False, "detail": "no camera host configured"}
-    if req.visca_udp if req.visca_udp is not None else settings.camera_1_visca_udp:
-        port = req.port or settings.camera_1_port
-        ok, detail = await _tcp_reachable(host, port, _timeout())
-        return {"ok": ok, "detail": f"HTTP-CGI {detail} (VISCA over UDP cannot be probed)"}
-    port = req.port or settings.camera_1_visca_port
-    ok, detail = await _tcp_reachable(host, port, _timeout())
-    return {"ok": ok, "detail": f"VISCA {detail}"}
+    use_udp = req.visca_udp if req.visca_udp is not None else settings.camera_1_visca_udp
+    # With UDP the wizard's port field is the camera's HTTP port, not the VISCA one.
+    port = settings.camera_1_visca_port if use_udp else (req.port or settings.camera_1_visca_port)
+    where = f"VISCA over {'UDP' if use_udp else 'TCP'} {host}:{port}"
+    if await _visca_answers(host, int(port), bool(use_udp)):
+        return {"ok": True, "detail": f"{where} answered a read-only position inquiry"}
+    return {"ok": False, "detail": f"{where} did not answer a read-only position inquiry"}
 
 
 async def _test_easyworship(req: TestRequest) -> dict:
@@ -357,7 +377,9 @@ async def _test_easyworship(req: TestRequest) -> dict:
         port = req.port or settings.easyworship_remote_port or 0
         if port:
             ok, detail = await _tcp_reachable(host, int(port), _timeout())
-            return {"ok": ok, "detail": f"EasyWorship remote {detail}"}
+            # A port that accepts a connection is not a paired session.
+            note = "; pairing is not checked by this test" if ok else ""
+            return {"ok": ok, "detail": f"EasyWorship remote {detail}{note}"}
     health = _health("easyworship")
     return {"ok": health.get("status") in ("ok", "mock"), "detail": health.get("detail", ""), "mock": health.get("status") == "mock"}
 

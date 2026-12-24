@@ -255,7 +255,14 @@ class Settings(BaseSettings):
     camera_1_username: str | None = None
     camera_1_password: str | None = None
     camera_1_visca_port: int = 1240  # VISCA-over-IP TCP port
-    camera_1_visca_udp: bool = False  # use UDP (Sony header) instead of TCP
+    camera_1_visca_udp: bool = False  # use UDP instead of TCP
+    # UDP only. "sony" = 8-byte sequence-numbered header (the behaviour so far);
+    # "raw" = bare VISCA in each datagram. Set it to what the camera's own
+    # documentation says; nothing is tried automatically.
+    camera_1_visca_framing: Literal["sony", "raw"] = "sony"
+    # Login scheme of the camera's web server (control CGI and snapshots). A
+    # rejected Digest login is never retried as Basic.
+    camera_1_http_auth: Literal["digest", "basic", "none"] = "digest"
     # VISCA-over-IP transport (app.cameras.visca). Two ACK timeouts in a row mark
     # the link dead: commands fall back to HTTP-CGI and a backoff reconnect runs.
     visca_ack_timeout_seconds: float = 0.5
@@ -328,6 +335,9 @@ class Settings(BaseSettings):
     mgx_usb_enabled: bool = False
     mgx_usb_device_name: str = "MGX"       # device-name substring match
     mgx_usb_device_index: int | None = None  # explicit PortAudio index override
+    # Narrow the name match to one host API (e.g. "WASAPI", "ASIO"); empty = any.
+    # Windows lists the same desk once per host API.
+    mgx_usb_host_api: str = ""
     mgx_usb_sample_rate: int = 48000       # raw capture rate; negotiated w/ driver
     mgx_usb_stall_seconds: float = 2.0     # no frames within this => degraded
 
@@ -389,6 +399,11 @@ class Settings(BaseSettings):
     # (pres_no/slide_no) and report failure if it never takes effect.
     easyworship_confirm_actions: bool = True
     easyworship_confirm_timeout_seconds: float = 1.5
+    # After a next/previous that EasyWorship did not confirm, the same move is
+    # not sent again for this long, unless EasyWorship reports its position
+    # first: if the first one did take effect, a second skips a slide.
+    # 0 turns the hold off.
+    easyworship_repeat_guard_seconds: float = 5.0
     # Schedule items in EasyWorship that precede the first service-plan item
     # (e.g. 1 for a standalone countdown slide at the top of the schedule).
     easyworship_schedule_offset: int = 0

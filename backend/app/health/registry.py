@@ -38,7 +38,8 @@ def _safe(name: str, fn: Callable[[], dict]) -> dict:
         return fn()
     except Exception as exc:  # noqa: BLE001 - a failing probe is itself a finding
         logger.warning("health probe failed", component=name, error=str(exc))
-        return _component("degraded", f"probe failed: {exc}")
+        # The exception text can hold an address or a path; its type is enough here.
+        return _component("degraded", f"probe failed: {type(exc).__name__}")
 
 
 def _atem() -> dict:
@@ -49,7 +50,16 @@ def _atem() -> dict:
     mock = bool(getattr(service, "mock", False))
     if connected:
         return _component("mock" if mock else "ok", "connected", mock=mock)
-    return _component("down", "not connected", mock=mock)
+    # Why not, without addresses or error text: this row is public.
+    session = getattr(service, "session_state", None)
+    detail = _ATEM_DOWN.get(session() if callable(session) else None, "not connected")
+    return _component("down", detail, mock=mock)
+
+
+_ATEM_DOWN = {
+    "bridge_unreachable": "not connected: ATEM bridge not answering",
+    "hardware_disconnected": "not connected: bridge running, no switcher session",
+}
 
 
 def _livestream() -> dict:
@@ -116,7 +126,9 @@ def _camera_component(cameras: list[dict]) -> dict:
     detail = f"{len(connected)}/{len(cameras)} verified; {len(reachable)}/{len(cameras)} reachable"
     if unchecked:
         detail += f"; {len(unchecked)} need a fresh probe"
-    return _component(status, detail, cameras=cameras)
+    # This row is public: each camera's condition, not its address.
+    public = [{key: value for key, value in camera.items() if key != "host"} for camera in cameras]
+    return _component(status, detail, cameras=public)
 
 
 def _easyworship() -> dict:
@@ -126,7 +138,21 @@ def _easyworship() -> dict:
     driver = info.get("driver", "")
     if "Mock" in driver:
         return _component("mock", driver, **{k: info.get(k) for k in ("current_item_label",)})
-    return _component("ok" if info.get("connected") else "down", driver, current_item=info.get("current_item_label"))
+    if info.get("connected"):
+        return _component("ok", driver, current_item=info.get("current_item_label"))
+    # How far the connection got, without addresses or names: this row is public.
+    stage = (info.get("connection") or {}).get("stage")
+    detail = f"{driver}: {_EASYWORSHIP_DOWN[stage]}" if stage in _EASYWORSHIP_DOWN else driver
+    return _component("down", detail, current_item=info.get("current_item_label"))
+
+
+_EASYWORSHIP_DOWN = {
+    "not_paired": "service answering; this device is not paired (approve it in EasyWorship)",
+    "service_unreachable": "EasyWorship remote service not answering",
+    "not_found": "no EasyWorship server found",
+    "ambiguous": "several EasyWorship servers advertised; none chosen",
+    "connecting": "connecting",
+}
 
 
 def _mixer() -> dict:
@@ -139,6 +165,9 @@ def _mixer() -> dict:
         return _component("down", "meter feed disconnected")
     if info.get("stale"):
         return _component("degraded", f"meters stale > {info.get('stale_seconds')}s")
+    if not info.get("channels"):
+        # An open socket is not a meter reading.
+        return _component("degraded", "meter feed connected; no meters received yet")
     return _component("ok", "meter feed live")
 
 
@@ -160,13 +189,13 @@ def _audio() -> dict:
 def _ollama() -> dict:
     from app.agents.ollama_discovery import ollama_locator
 
+    # The address stays out of this row: /health/ is served without a login.
     info = ollama_locator.status()
-    base = info.get("base_url")
     if not settings.enable_ai_director:
-        return _component("off", "AI director disabled", base_url=base)
+        return _component("off", "AI director disabled")
     if info.get("enabled") and not info.get("host"):
-        return _component("degraded", "Ollama not discovered yet", base_url=base)
-    return _component("ok", f"configured ({info.get('source') or 'static'})", base_url=base)
+        return _component("degraded", "Ollama not discovered yet")
+    return _component("ok", f"configured ({info.get('source') or 'static'})")
 
 
 def _ai_director() -> dict:
@@ -256,8 +285,8 @@ def _database_probe() -> dict:
         with _engine.connect() as conn:
             conn.execute(text("SELECT 1"))
     except Exception as exc:  # noqa: BLE001
-        return _component("down", f"unreachable: {type(exc).__name__}", host=settings.postgres_host)
-    return _component("ok", f"reachable in {(time.monotonic() - started) * 1000:.0f} ms", host=settings.postgres_host)
+        return _component("down", f"unreachable: {type(exc).__name__}")
+    return _component("ok", f"reachable in {(time.monotonic() - started) * 1000:.0f} ms")
 
 
 def _database() -> dict:
@@ -310,6 +339,6 @@ async def component_health_async() -> Dict[str, dict]:
         cameras = await camera_service.probe_cameras()
         components["cameras"] = _camera_component(cameras)
     except Exception as exc:  # noqa: BLE001 - a failing probe is itself a finding
-        logger.warning("health probe failed", component="cameras", error=str(exc))
-        components["cameras"] = _component("degraded", f"probe failed: {exc}")
+        logger.warning("health probe failed", component="cameras", error=type(exc).__name__)
+        components["cameras"] = _component("degraded", f"probe failed: {type(exc).__name__}")
     return components

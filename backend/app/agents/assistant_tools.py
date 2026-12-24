@@ -345,6 +345,9 @@ def get_mixer_status() -> str:
             "channel": channel,
             "rms_db": round(mixer_service.channel_rms(channel), 1),
             "active": mixer_service.channel_active(channel, settings.speech_active_db),
+            # false: no fresh meter for this channel, so rms_db and active say
+            # nothing (they are not a reading of silence).
+            "available": mixer_service.channel_available(channel),
         }
     perception = None
     try:
@@ -358,6 +361,7 @@ def get_mixer_status() -> str:
         {
             "connected": mixer_service.connected,
             "mock": mixer_service.mock,
+            "meters": mixer_service.availability(),
             "control": (
                 "desk faders/preamps/mutes/pan are console-only; per-channel HPF/EQ/comp/trim/FX, "
                 "feedback guard and mix keeper are controllable via the software-DSP tools when engaged"
@@ -599,7 +603,7 @@ async def easyworship_goto_slide(number: int) -> str:
         return _err("slide number must be >= 1")
     try:
         ok = await easyworship_service.goto_slide(number)
-        return _ok({"ok": ok, "slide": number})
+        return _ok({"ok": ok, "slide": number, "result": easyworship_service.last_result()})
     except Exception as e:
         return _err(str(e))
 

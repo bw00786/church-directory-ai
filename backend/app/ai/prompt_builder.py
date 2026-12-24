@@ -158,28 +158,47 @@ def render_timing(snapshot: dict, now: datetime) -> list[str]:
     return lines
 
 
+def _recently_singing_roles(snapshot: dict) -> set:
+    """Roles with a transcript line marked as singing in the last 20 seconds."""
+    return {
+        line.get("role")
+        for line in snapshot.get("transcript_recent") or []
+        if isinstance(line, dict) and line.get("is_singing") and (line.get("age_seconds") or 0) <= 20
+    }
+
+
+def _speaking_detail(info: dict, now: datetime) -> str:
+    """What is known about one role: no audio, speaking, or measured silent."""
+    if info.get("available") is False:
+        return "UNKNOWN (no audio for this role; not evidence of silence)"
+    if info.get("speaking"):
+        speaking_for = info.get("speaking_for")
+        if speaking_for is None:
+            speaking_for = _age_from(info.get("since"), now)
+        return f"SPEAKING for {_fmt_seconds(speaking_for)}"
+    last = info.get("last_spoke_at")
+    ago = None if last is None else _age_from(last, now)
+    if ago is None:
+        return "silent (has not spoken)"
+    return f"silent (last spoke {_fmt_seconds(ago)} ago)"
+
+
+def _role_lines(roles: dict, singing_roles: set, now: datetime) -> list[str]:
+    lines = []
+    for role, info in roles.items():
+        info = info if isinstance(info, dict) else {}
+        detail = _speaking_detail(info, now)
+        if role in singing_roles or info.get("singing") or info.get("is_singing"):
+            detail += " [singing]"
+        lines.append(f"- {role}: {detail}")
+    return lines
+
+
 def render_speaking(snapshot: dict, now: datetime) -> list[str]:
     roles = snapshot.get("speaking_roles")
-    singing_roles = set()
-    for line in snapshot.get("transcript_recent") or []:
-        if isinstance(line, dict) and line.get("is_singing") and (line.get("age_seconds") or 0) <= 20:
-            singing_roles.add(line.get("role"))
+    singing_roles = _recently_singing_roles(snapshot)
     if isinstance(roles, dict) and roles:
-        lines = []
-        for role, info in roles.items():
-            info = info if isinstance(info, dict) else {}
-            speaking = bool(info.get("speaking"))
-            if speaking:
-                since = info.get("since")
-                for_s = _fmt_seconds(info.get("speaking_for") if info.get("speaking_for") is not None else _age_from(since, now))
-                detail = f"SPEAKING for {for_s}"
-            else:
-                last = info.get("last_spoke_at")
-                ago = _age_from(last, now) if last is not None else None
-                detail = f"silent (last spoke {_fmt_seconds(ago)} ago)" if ago is not None else "silent (has not spoken)"
-            if role in singing_roles or info.get("singing") or info.get("is_singing"):
-                detail += " [singing]"
-            lines.append(f"- {role}: {detail}")
+        lines = _role_lines(roles, singing_roles, now)
         active = snapshot.get("active_speakers")
         if active:
             lines.append(f"Active now: {', '.join(str(a) for a in active)}")
@@ -276,9 +295,11 @@ def render_plan_cursor(snapshot: dict, plan_elements: Sequence[Any]) -> list[str
 def render_on_air(snapshot: dict) -> list[str]:
     program = snapshot.get("atem_program")
     preview = snapshot.get("atem_preview")
+    # A dropped control link leaves the last values seen, which may be old.
+    age = "" if snapshot.get("atem_state_current", True) else " (last known; ATEM link is down)"
     lines = [
-        f"ATEM program input: {program if program is not None else 'unknown'}",
-        f"ATEM preview input: {preview if preview is not None else 'unknown'}",
+        f"ATEM program input: {program if program is not None else 'unknown'}{age}",
+        f"ATEM preview input: {preview if preview is not None else 'unknown'}{age}",
         f"Camera role on air: {snapshot.get('camera_role') or 'unknown'}",
         f"EasyWorship item: {snapshot.get('easyworship_item') or 'unknown'}",
     ]

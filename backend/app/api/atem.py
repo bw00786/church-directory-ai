@@ -15,28 +15,51 @@ router = APIRouter(prefix="/atem", tags=["ATEM"])
 
 @router.get("/status")
 async def get_status(atem: AtemService = Depends(get_atem_service)):
-    """Get current ATEM state."""
+    """Get current ATEM state.
+
+    ``mock`` is true when the state comes from the simulated switcher, and
+    ``session_state`` says what is known about the real one. 503 when there is
+    no session: last-known program/preview are not served as current.
+    """
     try:
         if not await atem.is_connected():
-            raise HTTPException(status_code=503, detail="ATEM not connected")
-        return await atem.get_state()
+            raise HTTPException(status_code=503, detail=_not_connected(atem))
+        state = await atem.get_state()
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error("Error getting ATEM status", error=str(e))
+        logger.error("Error getting ATEM status", error=type(e).__name__)
         raise HTTPException(status_code=500, detail=str(e))
+    if not state.connected:
+        # The bridge answered, but it has no session with the switcher.
+        raise HTTPException(status_code=503, detail=_not_connected(atem))
+    return {**state.model_dump(mode="json"), "mock": atem.mock, "session_state": atem.session_state()}
+
+
+def _not_connected(atem: AtemService) -> str:
+    """Why there is no session, in words an operator can act on."""
+    state = atem.session_state()
+    if state == "bridge_unreachable":
+        return "ATEM not connected: the ATEM bridge is not answering"
+    if state == "hardware_disconnected":
+        return "ATEM not connected: the bridge is running but has no session with the switcher"
+    return "ATEM not connected"
+
+
+@router.get("/session")
+async def session(atem: AtemService = Depends(get_atem_service)):
+    """Bridge reachability, switcher session, address resolution and state
+    freshness, kept apart. Read-only: it connects to nothing."""
+    return atem.status()
 
 
 @router.get("/resolver")
 async def resolver_status():
-    """The ATEM address the resolver is using (configured/discovered), for the UI."""
+    """The ATEM address the resolver is using (configured/discovered), how it
+    was matched and how far that match can be trusted, for the UI."""
     from app.atem.resolver import atem_resolver
-    from app.config import settings
 
-    return {
-        "enabled": settings.atem_resolve_enabled,
-        "configured_ip": settings.atem_ip,
-        "resolved_ip": atem_resolver._resolved,
-        "effective_ip": atem_resolver._resolved or settings.atem_ip,
-    }
+    return atem_resolver.describe()
 
 
 @router.post("/connect")
@@ -44,12 +67,14 @@ async def connect(atem: AtemService = Depends(get_atem_service)):
     """Connect to ATEM."""
     try:
         connected = await atem.connect()
-        if not connected:
-            raise HTTPException(status_code=503, detail="Failed to connect to ATEM")
-        return {"ok": True, "message": "Connected to ATEM"}
     except Exception as e:
-        logger.error("Error connecting to ATEM", error=str(e))
+        logger.error("Error connecting to ATEM", error=type(e).__name__)
         raise HTTPException(status_code=500, detail=str(e))
+    if not connected:
+        # The bridge's own words, cleaned and bounded by the service.
+        detail = atem.last_connect_error or "Failed to connect to ATEM"
+        raise HTTPException(status_code=503, detail=detail)
+    return {"ok": True, "message": "Connected to ATEM", "mock": atem.mock}
 
 
 @router.post("/disconnect")

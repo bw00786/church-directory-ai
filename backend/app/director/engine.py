@@ -20,7 +20,7 @@ from app.cameras.service import camera_service
 from app.config import settings
 from app.dependencies import get_atem_service_instance
 from app.domain.service_context import service_context
-from app.easyworship.service import easyworship_service
+from app.easyworship.service import easyworship_service, outcome_word
 from app.events.bus import event_bus
 from app.identity.service import identity_service
 from app.logging_config import get_logger
@@ -418,37 +418,13 @@ class ServiceDirector:
                 self._publish("atem_program", f"Program -> input {action.atem_input}", action)
 
             elif action.type == ActionType.PTZ_PRESET and (action.preset_id is not None or action.role):
-                camera_id = action.camera_id or 1
-                preset_id = action.preset_id
-                resolution = "configured"
-                if action.role:
-                    learned = identity_service.best_preset_for_role(action.role, camera_id)
-                    if learned is not None:
-                        preset_id, resolution = learned, "learned from identity recognition"
-                if preset_id is None:
-                    self._publish(
-                        "ptz_preset",
-                        f"No preset available for role '{action.role}' (nothing learned yet, no fallback)",
-                        action,
-                    )
-                else:
-                    note_command = getattr(camera_service, "note_command", None)
-                    if callable(note_command):
-                        note_command(camera_id, preset_id)  # the app, not the operator, is reframing
-                    ok = await camera_service.move_to_preset(camera_id, preset_id)
-                    if ok and action.role:
-                        service_context.set_camera_role(action.role)
-                    self._publish(
-                        "ptz_preset",
-                        f"Preset {preset_id} via {resolution} ({'ok' if ok else 'failed'})",
-                        action,
-                    )
+                await self._execute_preset(action)
 
             elif action.type == ActionType.SLIDE and action.slide_op is not None:
                 ok = await easyworship_service.action(action.slide_op)
                 self._publish(
                     "slide",
-                    f"EasyWorship {action.slide_op} ({'ok' if ok else 'failed'})",
+                    f"EasyWorship {action.slide_op} ({outcome_word(ok, easyworship_service)})",
                     action,
                 )
 
@@ -457,6 +433,32 @@ class ServiceDirector:
         except Exception as e:
             logger.warning("Cue action failed", type=action.type, error=str(e))
             self._publish("error", f"{action.type}: {e}", action)
+
+    async def _execute_preset(self, action: CueAction) -> None:
+        """Recall the cue's preset, or the one learned for its role."""
+        camera_id = action.camera_id or 1
+        preset_id, resolution = action.preset_id, "configured"
+        learned = identity_service.best_preset_for_role(action.role, camera_id) if action.role else None
+        if learned is not None:
+            preset_id, resolution = learned, "learned from identity recognition"
+        if preset_id is None:
+            self._publish(
+                "ptz_preset",
+                f"No preset available for role '{action.role}' (nothing learned yet, no fallback)",
+                action,
+            )
+            return
+        note_command = getattr(camera_service, "note_command", None)
+        if callable(note_command):
+            note_command(camera_id, preset_id)  # the app, not the operator, is reframing
+        ok = await camera_service.move_to_preset(camera_id, preset_id)
+        if ok and action.role:
+            service_context.set_camera_role(action.role)
+        self._publish(
+            "ptz_preset",
+            f"Preset {preset_id} via {resolution} ({'ok' if ok else 'failed'})",
+            action,
+        )
 
     # -- auto-advance ---------------------------------------------------------
     def _schedule_advance(self, cue: Cue, token: int) -> None:

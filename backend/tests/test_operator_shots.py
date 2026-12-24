@@ -414,7 +414,7 @@ async def test_start_seeds_from_context_and_stop_cancels(tmp_path, monkeypatch):
         assert status["running"] and status["program"] == 2 and status["preview"] == 1
         assert status["camera_role"] == "slides" and status["presets"] == {"1": 3}
         assert status["consumes"] == ["PROGRAM_CHANGED", "PREVIEW_CHANGED", "AUDIO_STARTED", "AUDIO_STOPPED",
-                                      "TRANSCRIPT", "PTZ_PRESTAGED"]
+                                      "AUDIO_UNAVAILABLE", "TRANSCRIPT", "PTZ_PRESTAGED"]
     finally:
         await recorder.stop()
     assert recorder.status()["running"] is False
@@ -428,3 +428,15 @@ def test_describe_minimal_samples():
         "Operator reframed camera 1 to preset 4 on preview during hymn while the vocalist was singing"
     long_hold = describe({"kind": "cut", "service_state": "sermon", "to_camera_role": "wide", "hold_seconds": 240})
     assert long_hold == "Operator cut to wide during sermon after 4 min on the previous shot"
+
+
+async def test_a_role_whose_audio_is_lost_is_no_longer_counted_as_speaking(tmp_path):
+    recorder, _, _, _ = _rig(tmp_path, clock=_Clock())
+    await recorder.handle({"event": "AUDIO_STARTED", "payload": {"role": "pastor"}})
+    assert "pastor" in recorder._speaking
+
+    await recorder.handle(
+        {"event": "AUDIO_UNAVAILABLE", "payload": {"speaker_role": "pastor", "speaking": False, "available": False}}
+    )
+
+    assert "pastor" not in recorder._speaking

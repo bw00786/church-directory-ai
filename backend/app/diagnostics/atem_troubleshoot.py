@@ -23,8 +23,6 @@ from typing import Any, Optional
 
 import httpx
 
-from app.config import settings
-
 from . import network
 from .monitor import stream_health_monitor
 
@@ -51,10 +49,15 @@ async def _bridge_alive(atem: Any, timeout: float = 2.0) -> tuple[bool, str]:
 def _atem_ip(atem: Any) -> tuple[Optional[str], dict]:
     from app.atem.resolver import atem_resolver
 
+    found = atem_resolver.describe()
     info = {
-        "configured_ip": settings.atem_ip,
-        "resolved_ip": atem_resolver._resolved,
+        "configured_ip": found["configured_ip"],
+        "resolved_ip": found["resolved_ip"],
         "last_connected_ip": getattr(atem, "_last_ip", None),
+        # How the resolved address was matched: an exact MAC is the switcher,
+        # a manufacturer prefix is only "a Blackmagic device".
+        "match": found["match"],
+        "confidence": found["confidence"],
     }
     return info["last_connected_ip"] or info["resolved_ip"] or info["configured_ip"], info
 

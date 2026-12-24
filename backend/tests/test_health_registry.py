@@ -14,7 +14,8 @@ def test_component_health_never_raises(monkeypatch):
     monkeypatch.setitem(registry.PROBES, "database", boom)
     health = registry.component_health()
     assert health["database"]["status"] == "degraded"
-    assert "probe exploded" in health["database"]["detail"]
+    # The row is public: it names the kind of failure, not the exception's text.
+    assert health["database"]["detail"] == "probe failed: RuntimeError"
     assert set(health) == set(registry.PROBES)
 
 
@@ -111,3 +112,38 @@ async def test_async_health_replaces_cached_camera_status_with_live_probe(monkey
 
     assert health["cameras"]["status"] == "down"
     assert health["cameras"]["cameras"][0]["connected"] is False
+
+
+async def test_a_failed_camera_probe_row_names_the_failure_not_its_text(monkeypatch):
+    from app.cameras.service import camera_service
+
+    async def boom():
+        raise RuntimeError("cannot reach 192.0.2.40:1259")
+
+    monkeypatch.setattr(registry, "component_health", lambda: {})
+    monkeypatch.setattr(camera_service, "probe_cameras", boom)
+
+    components = await registry.component_health_async()
+
+    assert components["cameras"]["detail"] == "probe failed: RuntimeError"
+
+
+def test_database_and_ollama_rows_carry_no_address(monkeypatch):
+    from app.agents.ollama_discovery import ollama_locator
+
+    monkeypatch.setattr(registry.settings, "enable_ai_director", True)
+    monkeypatch.setattr(
+        ollama_locator,
+        "status",
+        lambda: {"enabled": True, "host": "192.0.2.50", "base_url": "http://192.0.2.50:11434", "source": "mdns"},
+    )
+
+    assert registry._ollama() == {"status": "ok", "detail": "configured (mdns)"}
+
+    import app.database.connection as connection
+
+    def refuse():
+        raise RuntimeError("could not connect to db.internal.example")
+
+    monkeypatch.setattr(connection, "_engine", SimpleNamespace(connect=refuse))
+    assert registry._database_probe() == {"status": "down", "detail": "unreachable: RuntimeError"}

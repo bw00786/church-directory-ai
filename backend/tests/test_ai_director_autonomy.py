@@ -204,6 +204,7 @@ async def test_service_end_transition_proposed(monkeypatch):
     clock = {"t": 500.0}
     recognizer = ServiceEndRecognizer(now=lambda: clock["t"])
     ctx = _ctx_with([("pastor", "and now receive the benediction")])
+    ctx.set_speaking("pastor", False)  # the pastor's channel is heard, and is quiet
     _wire(monkeypatch, ai_decision=_continue(), ctx=ctx, service_end=recognizer)
 
     runtime = AIDirectorRuntime(action_engine=ActionEngine(PolicyEngine()))

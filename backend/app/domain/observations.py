@@ -16,6 +16,9 @@ class AudioObservation(BaseModel):
     channel: int
     speaker_role: str  # "pastor" | "liturgist" | "vocalist" | "congregation"
     speaking: bool
+    # False: there was no usable audio for this channel, so ``speaking`` says
+    # nothing (it is False, but that is not a reading of silence).
+    available: bool = True
     transcript: str = ""
     confidence: float = 0.0
     timestamp: datetime = Field(default_factory=_utcnow)
