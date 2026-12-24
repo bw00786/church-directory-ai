@@ -197,6 +197,20 @@ async def test_a01_a_lost_session_clears_the_tally_and_announces_nothing(rig, bu
     assert service._state.program_input == 3
 
 
+@pytest.mark.parametrize("command", ["set_program", "set_preview"])
+async def test_a01_the_call_that_finds_the_session_gone_sends_no_command(rig, command):
+    service, bridge = rig
+    assert await service.connect()
+    bridge.session = False  # nothing has noticed yet: the service still thinks it is connected
+    bridge.paths.clear()
+
+    with pytest.raises(ConnectionError, match="ATEM not connected"):
+        await getattr(service, command)(1)
+
+    assert set(bridge.paths) <= SAFE_PATHS, "the state read found the loss; no /program or /preview followed"
+    assert service.session_state() == "hardware_disconnected"
+
+
 async def test_a01_connect_accepted_but_no_session_is_not_connected(rig):
     service, bridge = rig
     bridge.connect_makes_session = False

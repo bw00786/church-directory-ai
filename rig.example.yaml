@@ -213,3 +213,16 @@ heading_synonyms:
 follower:
   cues: [first_song, scripture_reading, doxology, closing_praise]
   roles: [worship_leader, congregation, choir]
+
+# -- Readiness ---------------------------------------------------------------------
+# The components this room needs before a service can start. A listed component
+# that is down, switched off or running as a mock makes the system "not ready",
+# with the reason; everything not listed is optional and can only make it
+# "degraded". Names are the rows of GET /health/ready: database, memory, atem,
+# livestream, cameras, easyworship, mixer, audio, ollama, ai_director,
+# slide_verification, vision, voice.
+# Leave the section out to keep the older rule (any component down = not ready),
+# and leave it out on a development machine that runs on mocks.
+# See docs/operations-readiness.md.
+# readiness:
+#   required: [atem, cameras, easyworship, mixer]

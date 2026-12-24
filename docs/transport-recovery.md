@@ -109,6 +109,11 @@ A lost control link while streaming still publishes `STREAM_FAILURE` once, as
 before: the app can no longer see the stream, and that is worth an alert. It
 does not act on the stream.
 
+`set_program` and `set_preview` read the switcher's state before sending.
+When that read is the one that finds the session gone, they raise
+`ATEM not connected` and send nothing (part 4 of the work order; before, the
+command was posted to the bridge in the same call).
+
 **Recommended:** set `ATEM_RESOLVE_MAC` to the switcher's own MAC address.
 
 ## Mixer and USB audio
@@ -375,6 +380,9 @@ Record the result of each line.
 
 ## Not covered here
 
-Left for the later parts of the work order: the database migration, director
-inference and latency, the integrated preflight and fault injection, and the
-setup wizard's device list.
+The database migration is in [memory-database.md](memory-database.md),
+director inference and latency in
+[ai-director.md](ai-director.md#inference-reliability-wo-ai), and the
+integrated preflight, capabilities and health events in
+[operations-readiness.md](operations-readiness.md). The setup wizard's device
+list is not part of this work order.

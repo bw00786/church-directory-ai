@@ -839,7 +839,9 @@ class AIDirectorRuntime:
             await learning_recorder.record_auto(action)
             await self._maybe_shutdown(action)
         else:
-            cycle_log.log_action_outcome(cycle_id, action.model_dump(mode="json"), "rejected", result.detail)
+            # An equipment call that failed is not the policy saying no.
+            outcome = "failed" if result.failed else "rejected"
+            cycle_log.log_action_outcome(cycle_id, action.model_dump(mode="json"), outcome, result.detail)
             song_follower_service.notify_rejected(action)
         return result
 
@@ -901,6 +903,8 @@ class AIDirectorRuntime:
             cycle_log.log_action_outcome(cycle_id, action.model_dump(mode="json"), "executed_after_approval", result.detail)
             song_follower_service.notify_executed(action)
             await self._maybe_shutdown(action)
+        elif result.failed:
+            cycle_log.log_action_outcome(cycle_id, action.model_dump(mode="json"), "failed_after_approval", result.detail)
         await learning_recorder.record_approval(action)
         adaptive_confidence.record_feedback(_category_for(action.type), service_context.state.value, good=True)
         return {**result.model_dump(mode="json"), "id": proposal.id}

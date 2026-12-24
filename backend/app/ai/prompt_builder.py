@@ -418,7 +418,14 @@ def _camera_vision_line(key: Any, observation: Any) -> str:
 def _camera_vision_lines(cameras: Any) -> list[str]:
     if not isinstance(cameras, dict) or not cameras:
         return ["No per-camera detections yet."]
-    return [_camera_vision_line(key, obs) for key, obs in cameras.items()]
+    lines = [_camera_vision_line(key, obs) for key, obs in cameras.items()]
+    blind = [str(key) for key, obs in cameras.items() if isinstance(obs, dict) and obs.get("person_present") is None]
+    if blind:
+        lines.append(
+            f"No usable frame for: {', '.join(blind)}. That is not evidence the stage is empty; "
+            "do not act on it."
+        )
+    return lines
 
 
 def render_vision(snapshot: dict) -> list[str]:

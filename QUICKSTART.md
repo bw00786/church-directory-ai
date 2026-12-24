@@ -62,7 +62,7 @@ time on a new PC.
 - **Frontend UI**: http://localhost:5173 (dev server) or http://localhost:8000/app after `npm run build`
 - **Backend API**: http://localhost:8000 (canonical paths under `/api/v1/...`; legacy prefixes still work)
 - **API Docs**: http://localhost:8000/docs
-- **Health**: http://localhost:8000/health/ready — every component with `ok` / `mock` / `off` / `degraded` / `down`
+- **Health**: http://localhost:8000/health/ready — every component with `ok` / `mock` / `off` / `degraded` / `down`, and what the room can do with them (`capabilities`)
 - **ATEM Bridge**: http://127.0.0.1:8090
 - **Livestream health**: http://localhost:8000/atem/stream/diagnostics. Before each service press **Check** on the System Status panel's *Pre-service stream check* row ([docs/livestream-health.md](docs/livestream-health.md))
 

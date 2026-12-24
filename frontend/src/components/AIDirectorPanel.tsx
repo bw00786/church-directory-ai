@@ -6,7 +6,8 @@
  * (assisted-mode) actions.
  */
 
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useState } from 'react'
+import Alert from '@mui/material/Alert'
 import Card from '@mui/material/Card'
 import CardHeader from '@mui/material/CardHeader'
 import CardContent from '@mui/material/CardContent'
@@ -108,6 +109,16 @@ export function AIDirectorPanel() {
   const [now, setNow] = useState(() => Date.now())
   const pendingActions = status?.pending_actions ?? []
   const hasPending = pendingActions.length > 0
+  const [notCarriedOut, setNotCarriedOut] = useState<string | null>(null)
+
+  // An approval the equipment did not take must not vanish with its row.
+  const approveAndReport = useCallback(
+    async (id: string) => {
+      const result = await approve(id)
+      setNotCarriedOut(result?.failed ? (result.detail ?? 'did not complete') : null)
+    },
+    [approve],
+  )
 
   // Tick once a second while proposals are pending so TTL countdowns move between polls.
   useEffect(() => {
@@ -299,6 +310,12 @@ export function AIDirectorPanel() {
           </Paper>
         )}
 
+        {notCarriedOut && (
+          <Alert severity="error" sx={{ mt: 2 }} onClose={() => setNotCarriedOut(null)}>
+            Not carried out: {notCarriedOut}
+          </Alert>
+        )}
+
         {status && hasPending && (
           <>
             <Divider sx={{ my: 2 }} />
@@ -312,7 +329,7 @@ export function AIDirectorPanel() {
                   action={action}
                   fetchedAt={fetchedAt}
                   now={now}
-                  onApprove={approve}
+                  onApprove={approveAndReport}
                   onReject={reject}
                 />
               ))}

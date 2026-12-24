@@ -147,6 +147,9 @@ _START_SERVICES: Tuple[Step, ...] = (
     (_start_atem, "Failed to start ATEM auto-connect task"),
     # Livestream health: alerts when the ATEM stream cache fills or its timer stalls.
     ("app.diagnostics.monitor:stream_health_monitor.start", "Failed to start livestream health monitor"),
+    # Announce component failures and recoveries even when no one is polling
+    # readiness. Its first look is one interval from now, after the rest is up.
+    ("app.health.transitions:health_watch.start", "Failed to start the health watch"),
     # ATEM/EasyWorship came up after the context sync: seed program/item now.
     ("app.director.context_sync:context_sync.initial_sync", "Context initial sync failed"),
 )
@@ -164,6 +167,7 @@ _STOP_SLIDE_VERIFICATION: Step = (
 )
 
 _STOP_SERVICES: Tuple[Step, ...] = (
+    ("app.health.transitions:health_watch.stop", "Failed to stop the health watch"),
     ("app.mixer.service:mixer_service.stop", "Failed to stop mixer service"),
     ("app.audio.audio_observer:audio_observer.stop", "Failed to stop audio observer"),
     ("app.director.ai_director_runtime:ai_director_runtime.stop", "Failed to stop AI Director runtime"),
@@ -383,16 +387,23 @@ async def health_ready():
     """Readiness: aggregated component health (app.health.registry).
 
     ``status`` is ``ready`` when nothing is down, ``degraded`` when a component
-    is degraded, ``not_ready`` when one is down. Never triggers inference.
+    is degraded, ``not_ready`` when one is down (or, when the rig lists what
+    it requires, when a required one is down, off or mocked). ``capabilities``
+    says what the room can do; ``mock`` lists components that are not the
+    real equipment. Never triggers inference.
     """
-    from app.health.registry import component_health_async, overall_status
+    from app.health.registry import readiness_report
 
-    components = await component_health_async()
+    report = await readiness_report()
     return {
-        "status": overall_status(components),
+        "status": report["status"],
         "version": APP_VERSION,
-        "components": components,
+        "components": report["components"],
         "checks": {"api": "ok"},
+        "capabilities": report["capabilities"],
+        "blocking": report["blocking"],
+        "mock": report["mock"],
+        "required": report["required"],
     }
 
 

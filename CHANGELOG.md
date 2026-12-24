@@ -7,6 +7,62 @@ with `git tag vX.Y.Z && git push --tags` to run the release workflow.
 
 ## Unreleased
 
+### Operations readiness (work order WO-CD-2026-12-22, part 4)
+
+The system now says what the room can do, not only which parts answer, and a
+failed input no longer leads to an action. See
+[docs/operations-readiness.md](docs/operations-readiness.md) for the design,
+tests, migration notes, risk and rollback;
+[docs/operations-runbook.md](docs/operations-runbook.md) for the operator; and
+[docs/deployment-rollback.md](docs/deployment-rollback.md) for rollout,
+rollback and the on-site tests still pending.
+
+- **Capabilities.** `GET /health/ready` adds `capabilities` (manual control,
+  vision-based framing, audio-driven cues, presentation, stream telemetry,
+  memory, advisory AI), each `available`, `degraded`, `unavailable`,
+  `disabled` or `mock`; `blocking` (why it is not ready); and `mock` (the
+  components answering from a mock). Existing keys are unchanged.
+- **Required and optional components.** `readiness.required` in the rig
+  profile (or `READINESS_REQUIRED_COMPONENTS`) names what this room needs. A
+  required component that is down, switched off or a mock is `not_ready`;
+  the rest are optional. With no list the verdict is computed as before.
+- **Health events.** One `COMPONENT_HEALTH` event when a component starts
+  failing, one when the failure has lasted, one when it recovers, sharing a
+  correlation id, with retry count, next retry and time since it last worked;
+  at a bounded rate, and a flapping component is one failure. Also in the
+  log and at `GET /system/health/events`.
+- **Pre-service check.** `GET /system/preflight` and
+  `scripts/preflight.ps1`: route to each camera, a fresh frame, PTZ, switcher
+  session, mixer, audio device, EasyWorship, database and migration, model
+  and latency, livestream, configuration, CPU and memory. Read-only: it
+  moves, cuts, starts and changes nothing, and says so, with a list of what
+  it sent. A mock is a warning, never a pass; it cannot pass while the system
+  is `not_ready`; a camera that answers only over HTTP, and an EasyWorship
+  driver that cannot read back, are warnings. The operator panel's check row
+  now runs it.
+- **Operator panel.** "What the room can do", the reason it is not ready, a
+  line naming the mocks, and "(optional)" on components the rig does not need.
+- **Fixed: a failed equipment call aborted the AI cycle.** It is now a failed
+  action (`AI_ACTION_FAILED`, `failed: true`), not counted for pacing, and the
+  cycle goes on; approving such an action answers `executed: false` with the
+  reason, the panel shows "Not carried out", and the review lists it as
+  failed, not rejected.
+- **Changed: cameras configured as `driver: mock` read `mock`** in
+  `GET /health/ready`, where they read `down`.
+- **Fixed: a camera with no usable frame was described to the model as an
+  empty stage.** It is described as unknown, with an instruction not to act
+  on it.
+- **Fixed: `set_program` and `set_preview` could send a command in the call
+  that found the switcher session gone.** They stop before sending.
+- **Fixed: the health probe's warning logged the failing probe's error
+  text.** It logs the error type.
+- New settings `READINESS_REQUIRED_COMPONENTS`,
+  `HEALTH_WATCH_INTERVAL_SECONDS`, `HEALTH_SUSTAINED_SECONDS`,
+  `HEALTH_REMINDER_SECONDS`. Nothing needs to change in `.env` to keep the
+  current behaviour.
+- Not done by this change, and tracked as pending: every on-site test, the
+  camera and joystick network migration, and credential rotation.
+
 ### Memory database and AI director inference (work order WO-CD-2026-12-22, part 3)
 
 The memory database and the AI director's model each now say what state

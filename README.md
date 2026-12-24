@@ -377,6 +377,9 @@ Status panel reports "rebuild atem-bridge" until it is present.
 - [AI Service Director](docs/ai-director.md) — Audio VAD, Ollama decisions, action engine, modes, replay, inference reliability and the latency benchmark
 - [Memory database](docs/memory-database.md) — pgvector on the server, backup and restore check, migration, what works without it
 - [Installing at a church (Windows)](docs/install-windows.md) — Hardware checklist, setup script, secrets, first run, health checks
+- [Operator runbook](docs/operations-runbook.md) — Reading the status panel, the read-only pre-service check, what to do when a part fails, rehearsing on mocks
+- [Operations readiness](docs/operations-readiness.md) — Capabilities, required and optional components, `COMPONENT_HEALTH` events, `GET /system/preflight`
+- [Deployment and rollback](docs/deployment-rollback.md) — Rollout steps, rollback, network migration and credential rotation as operator tasks, on-site acceptance tracker
 - [Rig profile](docs/rig-profile.md) — `rig.yaml`: cameras, ATEM inputs, mixer channels, role shots, cue overrides, heading synonyms
 - [Backend setup](docs/backend-setup.md) — Development guide, authentication, environment variables, database migrations
 - [ATEM bridge](atem-bridge/README.md) — Building and running the native bridge

@@ -578,6 +578,9 @@ class AtemService:
             
             # Validate input
             state = await self.get_state()
+            if state.stale:
+                # That read found the session gone: send nothing after it.
+                raise ConnectionError("ATEM not connected")
             if not any(inp.id == input_id for inp in state.inputs):
                 raise ValueError(f"Invalid input: {input_id}")
             
@@ -632,6 +635,9 @@ class AtemService:
             
             # Validate input
             state = await self.get_state()
+            if state.stale:
+                # That read found the session gone: send nothing after it.
+                raise ConnectionError("ATEM not connected")
             if not any(inp.id == input_id for inp in state.inputs):
                 raise ValueError(f"Invalid input: {input_id}")
             

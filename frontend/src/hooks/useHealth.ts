@@ -3,11 +3,24 @@ import { useEffect, useState } from 'react'
 import { apiFetch } from '@/api/client'
 
 export type ComponentStatus = 'ok' | 'degraded' | 'down' | 'off' | 'mock'
+export type CapabilityState = 'available' | 'degraded' | 'unavailable' | 'disabled' | 'mock'
+export type PreflightStatus = 'pass' | 'warn' | 'fail' | 'skip'
 
 export interface ComponentHealth {
   status: ComponentStatus
   detail: string
+  /** false = the rig does not need this one to start a service. */
+  required?: boolean
   [key: string]: unknown
+}
+
+/** What the room can do, worked out by the backend from the component rows. */
+export interface Capability {
+  label: string
+  state: CapabilityState
+  detail: string
+  needs?: string[]
+  uses?: string[]
 }
 
 export interface ReadyResponse {
@@ -15,6 +28,12 @@ export interface ReadyResponse {
   version?: string
   components: Record<string, ComponentHealth>
   checks: Record<string, string>
+  capabilities?: Record<string, Capability>
+  /** Why the system is not ready: one entry per component that blocks it. */
+  blocking?: { component: string; reason: string }[]
+  /** Components answering from a mock: not the real equipment. */
+  mock?: string[]
+  required?: 'all' | string[]
 }
 
 export interface HealthState {

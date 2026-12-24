@@ -31,6 +31,7 @@ Every section is optional; omitted sections come from `.env`.
 | `roles` | PTZ framing role → `{camera, preset}`; **any role names** | the one role table: cue sheet `_preset(role=…)`, `camera_service.move_to_role`, AI Director `PTZ_SELECT_ROLE`, context sync, `CAMERA_ROLES` | `CAMERA_ROLE_<ROLE>_CAMERA/_PRESET` for roles the profile omits |
 | `cues[]` | overrides / additions / removals on the built-in cue sheet (below) | `build_cue_catalog()`, order-of-service upload, `/director/script` | none (built-in sheet) |
 | `heading_synonyms` | cue id (or `"id1,id2"`) → regexes for the order-of-service parser | `parse_order_of_service` | built-in table only |
+| `readiness` | `required`: the components of `GET /health/ready` this room needs to start a service (`atem`, `cameras`, `easyworship`, `mixer`, ...). A listed component that is down, switched off or a mock makes the system `not_ready`; everything else is optional. See [operations-readiness.md](operations-readiness.md#required-and-optional-components) | `rig().required_components()`, readiness verdict, the pre-service check's required checks | `READINESS_REQUIRED_COMPONENTS`; with neither, any component `down` means `not_ready` |
 | `follower` | `cues` the slide follower may advance during; transcript `roles` (must be mixer roles) | `rig().follower_cue_ids()` / `follower_roles()` | `SONG_FOLLOWER_CUES`, `SONG_FOLLOWER_ROLES` |
 
 Unknown keys anywhere are errors (a misspelt field is never silently ignored).
@@ -78,7 +79,7 @@ reports per changed section:
 
 | Applied live (re-read on every use) | Restart required |
 | --- | --- |
-| `roles`, `cues` (next script load / order upload), `heading_synonyms`, `follower`, `church`, `switcher` (input map, slides input) | `cameras` (registration/connection and vision snapshot inputs happen at startup), `mixer` (USB MAIN capture binds its role channels when it starts) |
+| `roles`, `cues` (next script load / order upload), `heading_synonyms`, `follower`, `church`, `switcher` (input map, slides input), `readiness` (next readiness poll) | `cameras` (registration/connection and vision snapshot inputs happen at startup), `mixer` (USB MAIN capture binds its role channels when it starts) |
 
 Services that cache the catalog (the running `ServiceDirector` script) pick the
 new cues up when a script is next loaded; the current service is never changed

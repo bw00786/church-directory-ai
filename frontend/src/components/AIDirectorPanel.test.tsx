@@ -78,6 +78,24 @@ describe('AIDirectorPanel', () => {
     expect(reject).toHaveBeenCalledWith('abc123')
   })
 
+  it('says so when an approved action was not carried out', async () => {
+    const user = userEvent.setup()
+    approve.mockResolvedValue({
+      approved: true,
+      executed: false,
+      failed: true,
+      detail: 'did not complete (ConnectionError); the equipment may or may not have acted: check it before repeating',
+    })
+    render(<AIDirectorPanel />)
+    expect(screen.queryByText(/Not carried out/)).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Approve' }))
+    expect(await screen.findByText(/Not carried out: did not complete \(ConnectionError\)/)).toBeInTheDocument()
+
+    approve.mockResolvedValue({ approved: true, executed: true, detail: 'camera -> pastor' })
+    await user.click(screen.getByRole('button', { name: 'Approve' }))
+    expect(screen.queryByText(/Not carried out/)).toBeNull()
+  })
+
   it('surfaces cycle latency and stale-context on the decision card', () => {
     render(<AIDirectorPanel />)
     expect(screen.getByText('812 ms')).toBeInTheDocument()
