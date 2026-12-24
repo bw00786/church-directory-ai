@@ -319,7 +319,9 @@ after DHCP address changes (see `OLLAMA_DISCOVERY_*` in
 [backend setup](docs/backend-setup.md#ollama-inference-check)).
 
 `GET /health/ollama` replaces `/health/anthropic`: it checks model metadata and
-performs bounded inference. Normal `GET /health` remains lightweight and does not
+performs bounded inference. Once API keys are configured, a caller without a
+key gets the verdict only (no server address or model tag) and at most one
+model call in 30 s. Normal `GET /health` remains lightweight and does not
 invoke the model. For a manual, hardware-free check, run
 [backend/scripts/test_ollama.py](backend/scripts/test_ollama.py) from the backend
 directory with its Python environment. Allow up to `LLM_TIMEOUT_SECONDS` for cold

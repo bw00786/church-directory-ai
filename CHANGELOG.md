@@ -38,7 +38,8 @@ design, migration notes, risk and rollback, and the on-site checklists.
   effective configuration (model and its source, context, reserve, deadline)
   is logged once and shown in `GET /director/ai/status`.
 - **Prompt budget.** Effective context less the system prompt and a reply
-  reserve, with a token estimate corrected by the model's own counts.
+  reserve, with a token estimate corrected by the model's own counts (two
+  agreeing replies, never looser than the starting ratio).
   Memory and transcript are trimmed before house rules. **A prompt that
   still does not fit is no longer sent**; the cycle returns "continue" and
   says why.
@@ -51,6 +52,21 @@ design, migration notes, risk and rollback, and the on-site checklists.
   wait for approval when the decision, or the model's recent p95, is slower
   than `AI_DIRECTOR_AUTONOMOUS_MAX_LATENCY_SECONDS` (5 s; 0 switches it off).
   A proposal's time-to-live counts from when its context was read.
+- **Waiting proposals.** A cut waiting out its minimum hold is dropped when
+  the program output changes, the director is paused or the mode leaves
+  `ai_directed`. A decision made in time replaces the proposal a slow one
+  left waiting. A proposal being executed is claimed, so an overlapping
+  cycle or approval cannot execute it twice.
+- **`GET /health/ollama` without a key.** Once API keys are configured, a
+  caller without a valid key gets `ok`, `provider`, `capabilities`, `reply`
+  and `error` only (no address, discovery state or model tag), and the model
+  runs at most once in 30 s for such callers. With a key, or with no keys
+  on a loopback host, the answer is unchanged.
+- **Memory errors are sorted.** Schema errors block, connection errors mean
+  unavailable, a statement the server failed pauses that kind of work with
+  its own backoff, and the caller's own bad data closes nothing.
+  `POST /api/memory/observations` limits `category`, `text` and `source`
+  (50, 20000, 100 characters).
 - **Benchmark.** `backend/scripts/benchmark_director.py`: decide-only, 30
   trials, p50/p95 per stage, token throughput, model memory, CPU and RAM.
 - New settings: `POSTGRES_CONNECT_TIMEOUT_SECONDS`, `MEMORY_SEARCH_TIMEOUT_MS`,

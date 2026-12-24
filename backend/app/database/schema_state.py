@@ -200,10 +200,44 @@ def inspect_schema(connection) -> SchemaState:
 _SCHEMA_SQLSTATES = frozenset({"42703", "42P01", "42704", "42883"})
 
 
-def is_schema_error(error: BaseException) -> bool:
-    """Did this statement fail because the migration has not been applied?"""
+# SQLSTATEs of a server that is going away or refusing connections:
+# connection exceptions (class 08), admin/crash shutdown and "cannot connect
+# now" (57P01-03), too many connections (53300).
+_CONNECTION_SQLSTATES = frozenset({"57P01", "57P02", "57P03", "53300"})
+# The caller's own data was wrong (class 22) or broke a constraint (class 23).
+_CALLER_SQLSTATE_CLASSES = ("22", "23")
+
+
+def sqlstate_of(error: BaseException) -> Optional[str]:
     original = getattr(error, "orig", None)
-    state = getattr(original, "sqlstate", None) or getattr(
+    return getattr(original, "sqlstate", None) or getattr(
         getattr(original, "diag", None), "sqlstate", None
     )
-    return state in _SCHEMA_SQLSTATES
+
+
+def is_schema_error(error: BaseException) -> bool:
+    """Did this statement fail because the migration has not been applied?"""
+    return sqlstate_of(error) in _SCHEMA_SQLSTATES
+
+
+def is_connection_error(error: BaseException) -> bool:
+    """Could the server not be reached at all (as opposed to a statement
+    that reached it and failed)? A driver error with no SQLSTATE never got
+    an answer from the server; a pool that timed out has no connection."""
+    if isinstance(error, (ConnectionError, TimeoutError, OSError)):
+        return True
+    if type(error).__name__ == "TimeoutError":  # sqlalchemy.exc.TimeoutError: pool exhausted
+        return True
+    if getattr(error, "connection_invalidated", False):
+        return True
+    if getattr(error, "orig", None) is None:
+        return False
+    state = sqlstate_of(error)
+    return state is None or state.startswith("08") or state in _CONNECTION_SQLSTATES
+
+
+def is_statement_error(error: BaseException) -> bool:
+    """A database statement that reached the server and failed for a reason
+    of the server's (timeout, lock, resources), not of the caller's data."""
+    state = sqlstate_of(error)
+    return state is not None and not state.startswith(_CALLER_SQLSTATE_CLASSES)

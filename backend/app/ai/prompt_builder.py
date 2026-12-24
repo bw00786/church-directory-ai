@@ -42,7 +42,8 @@ SECTION_ORDER = (
 )
 
 # Conservative chars-per-token for mixed prose/JSON on Qwen-class tokenizers.
-# The starting assumption; corrected by what the model reports (below).
+# The starting assumption, and the most optimistic the estimate ever gets;
+# what the model reports can only make it more careful (below).
 _CHARS_PER_TOKEN = 3.5
 _MIN_CHARS_PER_TOKEN = 2.0
 _MAX_CHARS_PER_TOKEN = 4.5
@@ -66,15 +67,19 @@ class TokenCalibration:
     """Characters per token, corrected by the prompt token count the model
     reports for prompts it was actually sent.
 
-    A denser tokenizer than assumed is believed at once (the estimate must
-    not run low); a sparser one is approached slowly. A count too small to be
-    the whole prompt (a server that reports only the uncached part) falls
-    outside the plausible range and is ignored.
+    The estimate only ever becomes more careful than the starting
+    assumption, never less: a count that says the tokenizer is sparser moves
+    it back towards the assumption and no further. A denser tokenizer is
+    believed when two replies in a row say so (the less extreme of the two);
+    one odd reply changes nothing, so it cannot shrink the budget until a
+    restart. A count too small to be the whole prompt (a server that reports
+    only the uncached part) falls outside the plausible range and is ignored.
     """
 
     def __init__(self) -> None:
         self.chars_per_token = _CHARS_PER_TOKEN
         self.samples = 0
+        self._denser: Optional[float] = None  # a denser reading awaiting a second
 
     def observe(self, chars: int, tokens: Optional[int]) -> None:
         if not tokens or tokens <= 0 or chars < _CALIBRATION_MIN_CHARS:
@@ -82,11 +87,15 @@ class TokenCalibration:
         measured = chars / tokens
         if not _MIN_CHARS_PER_TOKEN <= measured <= _MAX_CHARS_PER_TOKEN:
             return
-        if measured < self.chars_per_token:
-            self.chars_per_token = measured
-        else:
-            self.chars_per_token += 0.1 * (measured - self.chars_per_token)
         self.samples += 1
+        if measured >= self.chars_per_token:
+            self._denser = None
+            relaxed = self.chars_per_token + 0.1 * (measured - self.chars_per_token)
+            self.chars_per_token = min(_CHARS_PER_TOKEN, relaxed)
+            return
+        previous, self._denser = self._denser, measured
+        if previous is not None:
+            self.chars_per_token = min(self.chars_per_token, max(previous, measured))
 
     def reset(self) -> None:
         self.__init__()
@@ -638,14 +647,19 @@ def _last_transcript_line(draft: _Draft) -> bool:
     return True
 
 
+_HOUSE_RULES_CUT_NOTE = "\n(house rules truncated to fit the context window)"
+
+
 def _truncate_house_rules(draft: _Draft) -> bool:
-    excess = draft.tokens() - draft.budget
-    allowed = max(_MIN_HOUSE_RULES_CHARS, int(len(draft.rules) - excess * token_calibration.chars_per_token))
-    if allowed >= len(draft.rules):
+    """Cut the tail of the operator's rules by what the prompt is over,
+    counting the note that says so and one token of rounding."""
+    excess_tokens = draft.tokens() - draft.budget + 1
+    cut = math.ceil(excess_tokens * token_calibration.chars_per_token) + len(_HOUSE_RULES_CUT_NOTE)
+    rules = draft.rules.strip()
+    allowed = max(_MIN_HOUSE_RULES_CHARS, len(rules) - cut)
+    if allowed >= len(rules):
         return False
-    draft.sections["HOUSE RULES"] = (
-        draft.rules[:allowed].rstrip() + "\n(house rules truncated to fit the context window)"
-    )
+    draft.sections["HOUSE RULES"] = rules[:allowed].rstrip() + _HOUSE_RULES_CUT_NOTE
     return True
 
 

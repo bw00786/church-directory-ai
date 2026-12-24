@@ -54,7 +54,9 @@ tool calls rather than forced JSON. Inference uses a bounded invocation wrapper;
 valid JSON alone does not authorize actions or bypass typed parsing and policy.
 
 `GET /health/ollama` replaces `/health/anthropic` and performs a bounded
-metadata/inference check; `GET /health` does not invoke a model. See
+metadata/inference check; `GET /health` does not invoke a model. When API
+keys are configured, a caller without one gets the verdict only (see
+[who sees what](#what-healthollama-shows-without-a-key)). See
 [backend setup](backend-setup.md#ollama-inference-check) for the manual probe.
 This migration changes neither RAG embeddings nor voice enablement. Optional
 semantic vision stays opt-in, and voice playback stays disabled by default.
@@ -104,7 +106,11 @@ starts in the background before the decision loop:
 | `unreachable` | run, and the circuit breaker handles what follows | rechecked every 15 s |
 | `failed` (warm-up over its limit) | run | warm-up retried after 60 s |
 
-When Ollama is found at a new address the check and the load run again.
+When Ollama is found at a new address the check and the load run again,
+and cycles wait for them: the cycle that notices does not call a model that
+may not be loaded there. A recheck asked for while a check is running is not
+lost; it runs when that one ends. Each check also discards the token
+estimate learned from the previous model.
 The startup banner is not evidence of which model is in use: read
 `inference.model` in `GET /director/ai/status`, or `GET /health/ollama`.
 
@@ -123,15 +129,20 @@ budget for the live prompt = effective context
   context length when the server reports one.
 - The token estimate starts at 3.5 characters per token and is corrected by
   the prompt token count the model reports for prompts it was actually sent.
-  A denser tokenizer is believed at once; a count too small to be the whole
-  prompt is ignored.
+  It only ever becomes more careful than 3.5, never less. A denser reading
+  is believed when two replies in a row give one (the less extreme of the
+  two is used), so one odd reply cannot shrink the budget for the rest of
+  the run; sparser readings bring it back towards 3.5 a tenth at a time. A
+  count too small to be the whole prompt is ignored. The estimate starts
+  over whenever the model is checked again.
 - There is no minimum budget. If the system prompt and the reserve already
   fill the context, the budget is zero or negative and nothing is sent.
 - When the live prompt is too long it gives things up in this order:
   retrieved memory (to two items), transcript (to four lines), learned house
   style, all memory, transcript (to the last line), and only then the tail of
   the operator's house rules. TIMING, WHO IS SPEAKING, PLAN CURSOR, ON AIR,
-  VISION and RECENT ACTIONS are never trimmed.
+  VISION and RECENT ACTIONS are never trimmed. When house rules are cut,
+  the note that says so is counted in the budget, so the result fits.
 - No single item can crowd out the rest: a transcript line is cut at 400
   characters, an action entry at 200, a remembered moment at 300, and at
   most eight remembered moments are rendered.
@@ -165,6 +176,10 @@ the model carries all of them.
 
 Rules that hold for every cycle:
 
+- **Not searching is not finding nothing.** When memory was not searched
+  (the database is not ready for similarity search, or the embedding model
+  is not loaded yet) the prompt says `None (memory not searched: ...)`.
+  `None found for this moment.` is only said after a search that ran.
 - **One decision at a time.** A second call while one is in flight returns
   "continue" at once. Events that arrive meanwhile are answered by the next
   cycle, which reads the context as it then is.
@@ -202,6 +217,36 @@ mode) the operator. Three more rules sit in front of those:
 
 A proposal's time-to-live now counts from when its context was read, not
 from when the model answered, so a slow decision's proposal expires sooner.
+
+Proposals that are waiting follow the same idea:
+
+- **A cut waiting out its minimum hold is dropped when the picture
+  changes.** In `ai_directed` mode an action the pacing rule holds back is
+  retried when the hold ends. Any program change in the meantime (the
+  operator, the cue engine, another action) now drops it, as do pausing the
+  director and leaving `ai_directed` mode: it was right for a picture that
+  is no longer on air. Without a change it still runs when the hold ends.
+- **A decision made in time replaces the one left waiting by a slow one.**
+  A proposal held for approval because its decision was slow no longer
+  blocks the same action from a later, fast decision as a duplicate; the
+  waiting one is dropped (`replaced by a decision made in time`).
+- **One proposal is executed once.** A proposal being executed is claimed;
+  an overlapping cycle skips it, and an approval arriving at that moment is
+  answered `already being executed` and leaves the proposal alone.
+
+### What `/health/ollama` shows without a key
+
+`/health/` paths need no key. `GET /health/ollama` runs the model, and its
+full answer includes the Ollama address, the discovery state and the model
+tag. So:
+
+| Caller | Answer | How often the model runs |
+| --- | --- | --- |
+| auth disabled, unauthenticated reads allowed, or no keys on a loopback host | full, as before | every request |
+| a valid key (`X-API-Key` or `Authorization: Bearer`) | full, as before | every request |
+| keys configured, no key or a wrong one | `ok`, `provider`, `capabilities`, `reply`, `error` only | at most once in 30 s; the answer in between is the last one |
+
+The `error` text names the kind of failure, never the address.
 
 ### Choosing the deadline
 
@@ -278,12 +323,12 @@ server that can be slow, cold, gone, wrong, or cut off. No socket is opened.
 
 | Id | What is shown |
 | --- | --- |
-| L01 | budget arithmetic with no floor; memory and transcript given up before house rules; one huge item cannot crowd out the prompt; an unfittable prompt is never sent; the model's context caps the budget; the estimate follows the model's reported token count |
-| L02 | a reply past the deadline is cancelled; a server that hangs up or refuses yields "continue" without its address; four concurrent calls make one request; slow retrieval is left behind and never piles up; unavailable memory costs the cycle nothing |
-| L03 | cycles wait for the warm-up, which uses the same request options; a warm-up over its limit is retried later; a missing tag is reported and never called; a new address is checked again; unreachable is a state without the address; the effective configuration names its sources |
-| L04 | malformed, truncated, out-of-range and unknown-action replies move nothing in `ai_directed`; a reply cut off at the output limit is rejected; a decision is dropped when the program changed while it was made; a proposal is as old as its context |
+| L01 | budget arithmetic with no floor; memory and transcript given up before house rules; cut house rules still fit, note included; one huge item cannot crowd out the prompt; an unfittable prompt is never sent; the model's context caps the budget; the estimate follows two agreeing token counts, ignores one odd one, never goes above the starting ratio and starts over with a new model |
+| L02 | a reply past the deadline is cancelled; a server that hangs up or refuses yields "continue" without its address; four concurrent calls make one request; slow retrieval is left behind and never piles up; unavailable memory costs the cycle nothing and is described as not searched |
+| L03 | cycles wait for the warm-up, which uses the same request options; a warm-up over its limit is retried later; a missing tag is reported and never called; a new address is checked again before the next cycle, and a recheck asked for mid-check is kept; unreachable is a state without the address; the effective configuration names its sources |
+| L04 | malformed, truncated, out-of-range and unknown-action replies move nothing in `ai_directed`; a reply cut off at the output limit is rejected; a decision is dropped when the program changed while it was made; a held cut is dropped when the operator cuts, pauses or changes mode (through the event bus as well), and still runs when nothing changed; one proposal is never executed twice; a proposal is as old as its context |
 | L05 | failures open the breaker (no request while open), waits double to the cap, one success closes it, one event each way |
-| L06 | the policy floor still applies; `assisted` queues and `manual` only watches; a slow decision waits for approval and can still be approved; a slow model is approval-only until it is fast again; the limit can be switched off; only the model's actions are held back |
+| L06 | the policy floor still applies; `assisted` queues and `manual` only watches; a slow decision waits for approval and can still be approved; a decision made in time replaces it; a slow model is approval-only until enough fast cycles have replaced the slow ones; the limit can be switched off; only the model's actions are held back |
 
 ### Migration notes (inference)
 
@@ -302,6 +347,15 @@ server that can be slow, cold, gone, wrong, or cut off. No socket is opened.
 - When a decision and the service-end recognizer both propose actions in
   the same cycle they are now announced as two `AI_ACTIONS_PENDING_APPROVAL`
   events instead of one.
+- **`GET /health/ollama` without a key says less** once API keys are
+  configured: no `base_url`, `discovery` or `model`, and at most one model
+  call in 30 s. A monitor or script that reads those fields needs to send
+  a key. With no keys on a loopback host, or with a key, nothing changes.
+- A held proposal can now leave the queue with `AI_ACTIONS_PENDING_DROPPED`
+  reasons `the program output changed while this was waiting` and
+  `replaced by a decision made in time`.
+- The startup order has one more step: the model check starts before the
+  director runtime.
 
 ### Risk and rollback (inference)
 
@@ -343,8 +397,12 @@ To be done in rehearsal with the AV operator. Not done as part of this change.
 ### Known limits (inference)
 
 - The token estimate is characters divided by a calibrated ratio, not the
-  model's tokenizer. It errs on the high side and is corrected by the first
-  replies; the first prompt after a restart uses the starting ratio.
+  model's tokenizer. It errs on the high side; a model whose tokenizer is
+  denser than 3.5 characters per token is corrected for from its second
+  reply, so its first two prompts use the starting ratio.
+- A cut that was waiting out its hold is dropped on any program change,
+  including one the operator made to a source the cut would also have
+  suited. The next decision proposes it again if it still applies.
 - The latency window forgets nothing until 120 newer cycles have replaced
   the slow ones (about eight minutes at the default poll interval), so
   approval-only ends that long after the model becomes fast again.

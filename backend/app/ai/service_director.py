@@ -72,6 +72,14 @@ def _model_state():
     return director_model_state
 
 
+def _search_blocker(manager: Any) -> Optional[str]:
+    """Why memory could not be searched this cycle, if the manager says."""
+    try:
+        return manager.director_search_blocker()
+    except Exception:  # noqa: BLE001 - never worth a cycle
+        return None
+
+
 def _line_text(line: Any) -> str:
     return str(getattr(line, "text", None) or (line.get("text") if isinstance(line, dict) else line))
 
@@ -422,9 +430,11 @@ class AIServiceDirector:
             return "None (retrieval unavailable)."
         floor = settings.ai_director_memory_min_similarity
         relevant = [r for r in results if r.get("similarity", 0.0) >= floor]
-        if not relevant:
-            return "None found for this moment."
-        return relevant
+        if relevant:
+            return relevant
+        # "Nothing like this before" and "could not look" are different facts.
+        blocker = _search_blocker(memory_manager) if not results else None
+        return f"None (memory not searched: {blocker})." if blocker else "None found for this moment."
 
     async def _house_style(self, snapshot: dict) -> list[str]:
         if not settings.ai_director_use_memory_rag:

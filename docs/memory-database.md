@@ -48,10 +48,27 @@ cycle then ran the same failing SQL again.
    after a failure, doubling to 5 minutes, with jitter), and by
    `GET /api/memory/status`. One `MEMORY_DEGRADED` event is published when it
    gets worse and one `MEMORY_RESTORED` when it is `ready` again.
+
+   What a failed operation says about the database depends on the error:
+
+   | The error | What happens |
+   | --- | --- |
+   | schema (undefined table, column, type or function) | `migration_blocked`; that kind of work stops until the migration is applied |
+   | connection (refused, timed out, shutting down, too many connections, no answer) | `unavailable`; nothing is attempted |
+   | the server ran the statement and failed it (statement timeout, lock, resources) | that kind of work (`store` or `search`) is **paused**; the state stays as it was, and the other kind keeps working |
+   | the caller's own data (value too long, constraint) or an error before the statement was sent | this one operation fails; the gate does not move |
+
+   A pause lasts 5 s, then 10, doubling to 5 minutes for as long as that
+   statement keeps failing, and starts over at the first operation that
+   succeeds. A search that times out on every cycle is therefore tried a
+   few times an hour, not once per catalog check. A new kind of problem is
+   always checked again after 5 s, however long the previous one lasted.
 4. **A write that could not be stored is reported as not stored.**
    `record_observation` returns nothing and the drop is counted
    (`dropped_writes` in the status); `POST /api/memory/observations` answers
-   503 instead of 200. There is no retry queue for
+   503 instead of 200. Its `category`, `text` and `source` are limited to
+   50, 20000 and 100 characters (422 beyond that), so an oversized value is
+   refused before it reaches the database. There is no retry queue for
    observations: they are advisory history, and replaying them later with a
    different embedding model available would label them wrongly.
 5. **The text embedder is loaded at startup, off the event loop**, with its
@@ -217,14 +234,16 @@ now exits 3 with the blocker instead of a traceback.
 ## Reading the state while it runs
 
 - `GET /api/memory/status` (needs a login): the state, `detail`, `blocker`,
-  `can_store`, `can_search`, server and pgvector versions, applied schema
+  `can_store`, `can_search`, `paused` (which statements are failing, or
+  null), server and pgvector versions, applied schema
   versions, missing columns and indexes, the embedder's load state,
   `dropped_writes`, `skipped_cold_searches`, `turned_away` and
   `next_check_seconds`. The older keys (`backend`, `ready`,
   `indexed_dimensions`, `pgvector_version`, `spaces`, `error`) are unchanged.
 - `GET /health/ready`: a `memory` row, `ok` or `degraded` with a fixed
-  sentence. No address, user or server message appears there (the endpoint
-  needs no login).
+  sentence (while paused: `memory queries are failing and paused; store
+  still works`). No address, user or server message appears there (the
+  endpoint needs no login).
 - Log lines: `memory search unavailable: the vector migration is blocked` at
   startup, then one line per change of state.
 
@@ -250,8 +269,8 @@ and are in the integration tests below.
 | D01 | missing pgvector, no privilege and too-old pgvector each give their own blocker; the relational part is still applied; no failing SQL is run |
 | D02 | the migration applies additively to an old schema and a second run changes nothing |
 | D03 | search never crosses embedding spaces or dimensions, leaves out unlabelled legacy rows and zero vectors, ranks like a brute-force cosine, and uses the HNSW index for its dimension |
-| D04 | with the gate closed, retrieval and writes touch nothing (200 cycles, no query), and a dropped write is reported as dropped |
-| D05 | the gate reopens when the server is back or pgvector appears, with one event each way |
+| D04 | with the gate closed, retrieval and writes touch nothing (200 cycles, no query), and a dropped write is reported as dropped; a search that times out pauses search only and is not an outage; a statement that keeps failing on a healthy server is tried less and less; the caller's own mistake does not close the gate; an oversized observation is refused with 422 |
+| D05 | the gate reopens when the server is back or pgvector appears, with one event each way; a new problem is checked after 5 s however long the last one lasted |
 
 Integration tests against real servers, opt-in, each in a database it
 creates and drops itself (`backend/tests/test_memory_database_integration.py`):
@@ -324,3 +343,7 @@ as part of this change.
   current retry interval (at most five minutes), or at once when
   `/api/memory/status` is requested.
 - Unlabelled legacy rows stay out of search until someone runs the backfill.
+- A driver error the classification does not recognise is treated as that
+  one operation failing (counted in the log as not an outage). If the
+  server really is down, the next operation's connection error closes the
+  gate.

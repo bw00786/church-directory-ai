@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from _fake_ollama import BASE_URL, CUT_TO_PASTOR, MODEL, FakeOllama
+from _fake_ollama import BASE_URL, CONTINUE, CUT_TO_PASTOR, MODEL, FakeOllama
 
 from app.agents import director_model as director_model_module
 from app.agents import llm as llm_module
@@ -208,14 +208,120 @@ async def test_l01_the_estimate_follows_the_token_count_the_model_reports(ollama
 
     ollama.prompt_tokens = int(sent / 2.8)  # a denser tokenizer than assumed
     await director.decide(context)
-    dense = token_calibration.chars_per_token
+    after_one = token_calibration.chars_per_token
+    await director.decide(context)
+    after_two = token_calibration.chars_per_token
 
     ollama.prompt_tokens = 40  # only the uncached tail: not the whole prompt
     await director.decide(context)
 
-    assert assumed == 3.5 and 2.7 < dense < 2.9, "believed at once: the estimate must not run low"
-    assert token_calibration.chars_per_token == dense, "an implausible count is ignored"
-    assert director.status()["prompt"]["calibration"]["samples"] == 1
+    assert assumed == 3.5 and after_one == 3.5, "one reply alone changes nothing"
+    assert 2.7 < after_two < 2.9, "two in a row are believed"
+    assert token_calibration.chars_per_token == after_two, "an implausible count is ignored"
+    assert director.status()["prompt"]["calibration"]["samples"] == 2
+
+
+def test_l01_one_odd_reply_cannot_shrink_the_budget_until_a_restart():
+    calibration = prompt_builder.TokenCalibration()
+
+    calibration.observe(12000, 5850)  # 2.05 characters per token, once
+    assert calibration.chars_per_token == 3.5
+    for _ in range(50):
+        calibration.observe(12000, 3600)  # 3.33, as before and after
+
+    assert round(calibration.chars_per_token, 2) == 3.33, "the usual reading, not the odd one"
+
+
+def test_l01_the_estimate_is_never_more_optimistic_than_the_starting_assumption():
+    calibration = prompt_builder.TokenCalibration()
+
+    for _ in range(200):
+        calibration.observe(12000, 2700)  # 4.4: sparse, or only most of the prompt counted
+    assert calibration.chars_per_token == 3.5
+
+    calibration.observe(12000, 4300)
+    calibration.observe(12000, 4200)  # dense twice: the less extreme of the two
+    assert round(calibration.chars_per_token, 2) == round(12000 / 4200, 2)
+
+    for _ in range(200):
+        calibration.observe(12000, 3000)  # sparse again: back towards the assumption, no further
+    assert 3.4 < calibration.chars_per_token <= 3.5
+
+
+async def test_l01_what_was_learned_about_one_model_is_forgotten_when_another_is_loaded(
+    ollama, monkeypatch
+):
+    state = _model_state(monkeypatch, ollama)
+    token_calibration.observe(12000, 4300)
+    token_calibration.observe(12000, 4300)
+    assert token_calibration.chars_per_token < 3.0
+
+    await state.prepare()
+
+    assert token_calibration.chars_per_token == 3.5
+
+
+@pytest.mark.parametrize("over_by", range(40, 700, 20))
+def test_l01_house_rules_are_cut_last_and_the_result_fits(over_by):
+    snapshot = {
+        "service_state": "sermon",
+        "transcript_recent": [
+            {"role": "pastor", "text": f"sentence number {n} of the sermon", "age_seconds": 30 - n}
+            for n in range(6)
+        ],
+    }
+    history = [
+        {"text": f"remembered moment {n}", "similarity": 0.9, "metadata": {}} for n in range(4)
+    ]
+    rules = "".join(f"Rule {n}: never cut away during the benediction.\n" for n in range(120))
+    style = ["hold the wide shot"]
+    roomy = build_director_prompt(
+        snapshot, history=history, house_rules=rules, house_style=style, token_budget=100_000
+    )
+    least = build_director_prompt(
+        snapshot, history="None.", house_rules="x" * 200, token_budget=100_000
+    )
+    budget = max(roomy.token_estimate - over_by, least.token_estimate + 60)
+
+    tight = build_director_prompt(
+        snapshot, history=history, house_rules=rules, house_style=style, token_budget=budget
+    )
+
+    assert tight.fits, "cutting the rules must end in a prompt that fits, note included"
+    assert tight.token_estimate <= tight.budget
+    if "house_rules" in tight.trimmed:
+        assert tight.trimmed[-1] == "house_rules" and "memory_dropped" in tight.trimmed
+        assert tight.sections["HOUSE RULES"].startswith("Rule 0:")
+        assert tight.sections["HOUSE RULES"].endswith(
+            "(house rules truncated to fit the context window)"
+        )
+        assert tight.sections["MEMORY"].startswith("None (left out")
+        assert "sentence number 5" in tight.sections["RECENT TRANSCRIPT"]
+
+
+def test_l01_the_later_trimming_steps_are_reached():
+    snapshot = {
+        "transcript_recent": [
+            {"role": "pastor", "text": f"line {n} " * 30, "age_seconds": n} for n in range(12)
+        ]
+    }
+    history = [{"text": f"moment {n} " * 30, "similarity": 0.9, "metadata": {}} for n in range(5)]
+    rules = "Keep the pastor on camera.\n" * 200
+    least = build_director_prompt(
+        snapshot, history="None.", house_rules="x" * 200, token_budget=100_000
+    )
+
+    cut = build_director_prompt(
+        snapshot, history=history, house_rules=rules, token_budget=least.token_estimate + 150
+    )
+    hopeless = build_director_prompt(snapshot, history=history, house_rules=rules, token_budget=50)
+
+    assert cut.fits and cut.trimmed[-3:] == [
+        "memory_dropped",
+        "transcript_last_line",
+        "house_rules",
+    ]
+    assert not hopeless.fits, "and when even that is not enough, it says so"
 
 
 # -- L02 timeouts and cancellation ----------------------------------------------
@@ -336,7 +442,9 @@ async def test_l02_memory_unavailable_costs_the_cycle_nothing(ollama, monkeypatc
     decisions = [await director.decide(ServiceContext()) for _ in range(5)]
 
     assert all(d.reason == "ok" for d in decisions)
-    assert "None found for this moment." in ollama.user_prompt()
+    prompt = ollama.user_prompt()
+    assert "None (memory not searched: the database is not ready for similarity search)." in prompt
+    assert "None found" not in prompt, "not looking is not the same as finding nothing"
     read.assert_not_called()
 
 
@@ -414,10 +522,27 @@ async def test_l03_a_server_found_at_a_new_address_is_checked_and_loaded_again(o
     monkeypatch.setattr(llm_module.get_director_llm, "cache_clear", Mock(), raising=False)
 
     ollama_discovery._reset_llm_clients()
-    assert state.blocks_inference() is None, "the cycle that notices goes ahead"
+    assert "model warming up" in state.blocks_inference(), "the cycle that notices already waits"
     await state._task
 
     assert state.state == "warm" and ollama.paths.count("/api/tags") == 2 and ollama.chats == 2
+
+
+async def test_l03_a_recheck_asked_for_during_a_check_is_not_lost(ollama, monkeypatch):
+    state = _model_state(monkeypatch, ollama)
+    ollama.delay = 0.1
+
+    state.start()
+    await asyncio.sleep(0.03)
+    state.recheck()  # Ollama was found at another address while this one was loading
+    await state._task
+    ollama.delay = 0.0
+
+    assert state.state == "warm" and state._recheck_due()
+    assert "model warming up" in state.blocks_inference()
+    await state._task
+    assert state.state == "warm" and not state._recheck_due()
+    assert ollama.paths.count("/api/tags") == 2
 
 
 async def test_l03_a_tag_without_a_version_means_latest(ollama, monkeypatch):
@@ -545,6 +670,113 @@ async def test_l04_a_decision_is_dropped_when_the_program_changed_while_it_was_m
     assert runtime.status()["last_cycle"]["stale"] is False
 
 
+def _held_cut(rig):
+    """ai_directed, and the model's cut is waiting out the minimum hold."""
+    runtime, director, moved = rig
+    clock = Clock()
+    policy = PolicyEngine(
+        min_camera_hold_seconds=8, action_confidence_thresholds={"camera_change": 0.85}
+    )
+    engine = ActionEngine(policy, clock=clock)
+    runtime._action_engine = engine
+    runtime.set_mode("ai_directed")
+    engine.note_program_change(commanded=True, at=clock.now - 1)  # a cut one second ago
+    return runtime, clock, moved
+
+
+async def test_l04_a_cut_waiting_out_its_hold_is_dropped_when_the_operator_cuts(rig, ollama):
+    runtime, clock, moved = _held_cut(rig)
+    await runtime.tick()
+    assert moved == [] and "min hold" in runtime.pending_proposals()[0]["held_reason"]
+
+    runtime.observe_event("PROGRAM_CHANGED", {"commanded": False})  # the operator cuts on the panel
+    ollama.reply = CONTINUE
+    clock.now += 60  # every hold has long expired
+    await runtime.tick()
+    await runtime.tick()
+
+    assert moved == [], "the cut was right for the picture before the operator changed it"
+    assert runtime.pending_actions == []
+
+
+async def test_l04_without_a_program_change_the_held_cut_still_runs(rig, ollama):
+    runtime, clock, moved = _held_cut(rig)
+    await runtime.tick()
+    ollama.reply = CONTINUE
+    clock.now += 10
+
+    await runtime.tick()
+
+    assert moved == ["pastor"]
+
+
+@pytest.mark.parametrize("take_control", ["pause", "manual", "assisted"])
+async def test_l04_a_held_cut_does_not_fire_after_the_operator_takes_control(
+    rig, ollama, take_control
+):
+    runtime, clock, moved = _held_cut(rig)
+    await runtime.tick()
+    ollama.reply = CONTINUE
+
+    if take_control == "pause":
+        runtime.pause()
+        runtime.resume()
+    else:
+        runtime.set_mode(take_control)
+        runtime.set_mode("ai_directed")
+    clock.now += 10
+    await runtime.tick()
+
+    assert moved == [] and runtime.pending_actions == []
+
+
+async def test_l04_a_program_change_on_the_bus_reaches_the_runtime(rig, ollama):
+    from app.events.bus import event_bus
+
+    runtime, clock, moved = _held_cut(rig)
+    await runtime.tick()
+    runtime._running = True
+    listener = asyncio.create_task(runtime._event_listener())
+    await asyncio.sleep(0.01)
+
+    event_bus.publish({"event": "PROGRAM_CHANGED", "payload": {"commanded": False}})
+    await asyncio.sleep(0.05)
+    runtime._running = False
+    listener.cancel()
+
+    assert runtime._program_changes == 1 and runtime.pending_actions == []
+
+
+async def test_l04_one_proposal_is_never_executed_twice(rig, ollama, monkeypatch):
+    runtime, director, moved = rig
+    runtime.set_mode("assisted")
+    await runtime.tick()
+    proposal = runtime.queue.pending()[0]
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_move(role):
+        moved.append(role)
+        started.set()
+        await release.wait()
+        return True
+
+    from app.cameras.service import camera_service
+
+    monkeypatch.setattr(camera_service, "move_to_role", slow_move)
+    runtime.set_mode("ai_directed")
+
+    first = asyncio.create_task(runtime._execute_proposal(proposal))
+    await started.wait()
+    second = await runtime._execute_proposal(proposal)  # an overlapping tick
+    approval = await runtime.approve_pending(proposal.id)  # and the operator, at the same moment
+    release.set()
+    result = await first
+
+    assert second is None
+    assert approval["executed"] is False and "already being executed" in approval["detail"]
+    assert result.executed and moved == ["pastor"]
+
+
 def test_l04_a_proposal_is_as_old_as_the_context_it_was_computed_from(monkeypatch):
     _set(monkeypatch, ai_director_pending_ttl_seconds=90.0)
     clock = Clock()
@@ -650,6 +882,32 @@ async def test_l06_a_slow_decision_waits_for_approval_even_in_ai_directed_mode(
     assert result["executed"] is True and moved == ["pastor"], "the operator can still take it"
 
 
+async def test_l06_a_decision_made_in_time_replaces_the_one_left_waiting_by_a_slow_one(
+    rig, ollama, monkeypatch
+):
+    runtime, director, moved = rig
+    runtime.set_mode("ai_directed")
+    _set(monkeypatch, ai_director_autonomous_max_latency_seconds=0.1)
+    published = []
+    monkeypatch.setattr("app.director.ai_director_runtime.event_bus.publish", published.append)
+
+    ollama.delay = 0.2
+    await runtime.tick()
+    assert moved == [] and len(runtime.pending_actions) == 1
+
+    ollama.delay = 0.0
+    await runtime.tick()
+
+    assert moved == ["pastor"], "not turned away as a duplicate of the stale proposal"
+    assert runtime.pending_actions == []
+    dropped = [
+        e["payload"][0]["drop_reason"]
+        for e in published
+        if e["event"] == "AI_ACTIONS_PENDING_DROPPED"
+    ]
+    assert dropped == ["replaced by a decision made in time"]
+
+
 async def test_l06_a_model_that_has_been_slow_is_approval_only_until_it_is_fast_again(
     rig, monkeypatch
 ):
@@ -669,7 +927,14 @@ async def test_l06_a_model_that_has_been_slow_is_approval_only_until_it_is_fast_
     switched = [e["payload"] for e in published if e["event"] == "AI_DIRECTOR_ADVISORY_ONLY"]
     assert [p["active"] for p in switched] == [True], "announced once, not every cycle"
 
-    director.latency.clear()
+    # Recovery is the window filling with fast cycles, not a reset: with 20
+    # slow ones in it, the 95th percentile clears once they are under 5%.
+    for _ in range(99):
+        director.latency.add(900)
+    await runtime.tick()
+    assert runtime.advisory_only, "20 slow of 120 is still more than one in twenty"
+    for _ in range(120):
+        director.latency.add(900)
     runtime.queue.clear()
     await runtime.tick()
 

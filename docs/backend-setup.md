@@ -162,7 +162,7 @@ backend's own /24) for port 11434. A host counts only if `/api/tags` answers
 like Ollama; one with `OLLAMA_MODEL` installed wins. It re-checks every
 `OLLAMA_DISCOVERY_INTERVAL_SECONDS` and right after a failed call, so a new
 lease heals without a restart; `GET /health/ollama` shows the result under
-`discovery`. Setting `OLLAMA_BASE_URL` turns discovery off. The EasyWorship
+`discovery` (with a key, once API keys are configured). Setting `OLLAMA_BASE_URL` turns discovery off. The EasyWorship
 remote driver likewise rediscovers the PC over mDNS when a discovered address
 stops answering. On the EasyWorship PC set the Windows environment
 variable `OLLAMA_HOST=0.0.0.0:11434`, restart Ollama, and allow inbound TCP

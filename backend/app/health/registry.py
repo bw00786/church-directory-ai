@@ -332,8 +332,12 @@ def _memory() -> dict:
 
     status = memory_capability.status()
     state = status["state"]
-    if state == "ready":
+    if state == "ready" and not status["paused"]:
         return _component("ok", "history and similarity search available", state=state)
+    if status["paused"]:
+        open_now = [name for name in ("store", "search") if status[f"can_{name}"]]
+        rest = f"; {' and '.join(open_now)} still works" if open_now else ""
+        return _component("degraded", f"memory queries are failing and paused{rest}", state=state)
     if state == "unknown":
         return _component("degraded", "not checked yet", state=state)
     what = "history is recorded; similarity search is off" if status["can_store"] else "nothing is recorded"

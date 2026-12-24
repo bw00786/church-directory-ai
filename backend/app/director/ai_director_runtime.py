@@ -30,7 +30,7 @@ from app.director.action_models import CAMERA_ACTION_TYPES, ActionResult, Direct
 from app.director.autonomy import adaptive_confidence, evidence_fusion, learning_recorder
 from app.director.phase import phase_reconciler
 from app.director.predictive_ptz import predictive_preview
-from app.director.proposals import Proposal, ProposalQueue, normalize_source
+from app.director.proposals import Proposal, ProposalQueue, effect_key, normalize_source
 from app.director.service_end import run_shutdown_bundle, service_end_recognizer
 from app.director.text_follower import song_follower_service
 from app.domain.service_context import TranscriptLine, service_context
@@ -141,6 +141,11 @@ class AIDirectorRuntime:
         self._nudged_at: Optional[float] = None
         # Why model decisions are queued for approval in ai_directed mode (None = they are not).
         self._advisory: Optional[str] = None
+        # Proposals queued for approval only because the model was slow: a
+        # later decision made in time replaces them.
+        self._advisory_ids: set = set()
+        # Proposals being executed right now, so two callers never run one twice.
+        self._executing: set = set()
 
     # -- mode ---------------------------------------------------------------------
     @property
@@ -152,6 +157,8 @@ class AIDirectorRuntime:
             raise ValueError(f"Invalid AI Director mode: {mode}")
         # An explicit mode choice ends any pause.
         self._paused_from = None
+        if mode != "ai_directed":
+            self._drop_held("the operator changed the AI Director mode")
         self._mode = mode
         event_bus.publish({"event": "AI_DIRECTOR_MODE_CHANGED", "payload": {"mode": mode}})
 
@@ -171,6 +178,7 @@ class AIDirectorRuntime:
         if self._paused_from is None:
             self._paused_from = self._mode
             self._mode = "manual"
+            self._drop_held("the operator paused the AI Director")
             event_bus.publish({"event": "AI_DIRECTOR_MODE_CHANGED", "payload": {"mode": "manual"}})
             event_bus.publish(
                 {"event": "AI_DIRECTOR_PAUSED", "payload": {"mode": "manual", "paused_from": self._paused_from}}
@@ -333,6 +341,10 @@ class AIDirectorRuntime:
         """Bus events the pacing rules and the recent-effects ledger depend on."""
         if event == "PROGRAM_CHANGED":
             self._program_changes += 1
+            # A cut waiting out its hold was right for the picture before
+            # this change, whoever made it. The model proposes again if it
+            # still wants it.
+            self._drop_held("the program output changed while this was waiting")
             commanded = bool(payload.get("commanded"))
             self._engine().note_program_change(commanded=commanded)
             if commanded:
@@ -412,6 +424,13 @@ class AIDirectorRuntime:
         """Pending slide advances the live slide has moved past would skip a slide if approved."""
         stale = self.queue.remove_where(lambda p: song_follower_service.is_stale(p.action))
         self._publish_dropped(stale, "stale slide advance (live slide changed)")
+
+    def _drop_held(self, reason: str) -> None:
+        """Drop proposals that are waiting to run by themselves (held by a
+        pacing rule). Ones waiting for the operator's approval stay."""
+        held = {proposal.id for proposal in self.queue.held()}
+        if held:
+            self._publish_dropped(self.queue.remove_where(lambda p: p.id in held), reason)
 
     def _expire(self) -> None:
         self._publish_dropped(self.queue.expire(), "expired")
@@ -659,6 +678,8 @@ class AIDirectorRuntime:
         if self._mode == "manual":
             outcome["dropped"] = self._observe_only(actions)
             return outcome
+        if advisory is None and self._mode == "ai_directed":
+            self._replace_advisory(actions)
         accepted = self._submit(actions, source, age_seconds, outcome["dropped"])
         if not accepted:
             return outcome
@@ -704,10 +725,23 @@ class AIDirectorRuntime:
             dropped.append(payload)
         return accepted
 
-    @staticmethod
-    def _await_approval(accepted: List[Proposal], advisory: Optional[str]) -> List[dict]:
+    def _replace_advisory(self, actions: List[DirectorAction]) -> None:
+        """A decision made in time takes the place of the same action left
+        waiting for approval by a slow one; otherwise it would be turned
+        away as a duplicate until that one expired."""
+        self._advisory_ids &= {proposal.id for proposal in self.queue.pending()}
+        if not self._advisory_ids:
+            return
+        wanted = {effect_key(action) for action in actions}
+        replaced = self.queue.remove_where(lambda p: p.id in self._advisory_ids and p.effect_key() in wanted)
+        self._advisory_ids -= {proposal.id for proposal in replaced}
+        self._publish_dropped(replaced, "replaced by a decision made in time")
+
+    def _await_approval(self, accepted: List[Proposal], advisory: Optional[str]) -> List[dict]:
         """Leave the proposals queued for the operator and announce them."""
         extra = {"advisory": advisory} if advisory else {}
+        if advisory:
+            self._advisory_ids.update(proposal.id for proposal in accepted)
         for proposal in accepted:
             cycle_log.log_action_outcome(
                 proposal.cycle_id or "unknown", proposal.action.model_dump(mode="json"), "pending_approval",
@@ -760,7 +794,18 @@ class AIDirectorRuntime:
         song_follower_service.notify_rejected(action)
 
     async def _execute_proposal(self, proposal: Proposal) -> Optional[ActionResult]:
-        """ai_directed path: ledger + fusion + adaptive gates, then the paced, policy-gated engine."""
+        """ai_directed path, once per proposal: a second caller arriving
+        while it runs (an overlapping tick, an approval) does nothing."""
+        if proposal.id in self._executing:
+            return None
+        self._executing.add(proposal.id)
+        try:
+            return await self._execute_claimed(proposal)
+        finally:
+            self._executing.discard(proposal.id)
+
+    async def _execute_claimed(self, proposal: Proposal) -> Optional[ActionResult]:
+        """Ledger + fusion + adaptive gates, then the paced, policy-gated engine."""
         action = proposal.action
         cycle_id = proposal.cycle_id or self._last_cycle_id or "unknown"
 
@@ -825,8 +870,14 @@ class AIDirectorRuntime:
     async def approve_pending(self, ref: Union[int, str]) -> dict:
         """Execute one pending (assisted-mode) action by id (or legacy index)."""
         proposal = self._resolve(ref)
-        self.queue.pop(proposal.id)
         action = proposal.action
+        if proposal.id in self._executing:
+            return {
+                **ActionResult(action=action, approved=False, executed=False, detail="already being executed")
+                .model_dump(mode="json"),
+                "id": proposal.id,
+            }
+        self.queue.pop(proposal.id)
         cycle_id = proposal.cycle_id or self._last_cycle_id or "unknown"
         if song_follower_service.is_stale(action):
             # The live slide moved since this was proposed; advancing now would skip a slide.

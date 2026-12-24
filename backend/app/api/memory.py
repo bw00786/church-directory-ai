@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.dependencies import get_memory_manager
 
@@ -16,9 +16,11 @@ def retrieval_status(memory_manager=Depends(get_memory_manager)):
 
 
 class RecordObservationRequest(BaseModel):
-    category: str
-    text: str
-    source: str = "manual"
+    # The limits are the columns' own: a value the database would refuse is
+    # refused here, as the caller's error and not as a database failure.
+    category: str = Field(max_length=50)
+    text: str = Field(max_length=20000)
+    source: str = Field(default="manual", max_length=100)
 
 
 @router.post("/observations")

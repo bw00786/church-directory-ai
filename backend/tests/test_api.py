@@ -52,6 +52,75 @@ def test_health_ollama_returns_mocked_probe(monkeypatch, ok):
     probe.assert_awaited_once_with()
 
 
+_OLLAMA_CHECK = {
+    "ok": True,
+    "provider": "ollama",
+    "model": "qwen3.8:latest",
+    "base_url": "http://192.0.2.44:11434",
+    "capabilities": ["tools"],
+    "reply": "pong",
+    "discovery": {"active": "http://192.0.2.44:11434", "candidates": ["studio-mac.local"]},
+}
+
+
+def _keys_required(monkeypatch):
+    import app.main as main_module
+
+    for name, value in {
+        "api_auth_enabled": True,
+        "api_allow_unauthenticated_reads": False,
+        "api_key": "operator-key-0123456789abcdef",
+        "api_admin_key": "admin-key-0123456789abcdef",
+    }.items():
+        monkeypatch.setitem(settings.__dict__, name, value)
+    monkeypatch.setattr(main_module, "_anonymous_ollama", {"at": None, "result": None})
+
+
+def test_health_ollama_without_a_key_gives_the_verdict_and_not_where_the_server_is(monkeypatch):
+    _keys_required(monkeypatch)
+    probe = AsyncMock(return_value=dict(_OLLAMA_CHECK))
+    monkeypatch.setattr(llm_module, "check_ollama_connection", probe)
+
+    answers = [client.get("/health/ollama") for _ in range(25)]
+
+    assert {answer.status_code for answer in answers} == {200}
+    assert answers[0].json() == {"ok": True, "provider": "ollama", "capabilities": ["tools"], "reply": "pong"}
+    assert all("192.0.2.44" not in answer.text and "studio-mac" not in answer.text for answer in answers)
+    assert probe.await_count == 1, "a caller without a key cannot make the model run on every request"
+
+
+def test_health_ollama_with_a_key_is_the_full_check_every_time(monkeypatch):
+    _keys_required(monkeypatch)
+    probe = AsyncMock(return_value=dict(_OLLAMA_CHECK))
+    monkeypatch.setattr(llm_module, "check_ollama_connection", probe)
+    headers = {"X-API-Key": "operator-key-0123456789abcdef"}
+
+    first = client.get("/health/ollama", headers=headers)
+    second = client.get("/health/ollama", headers=headers)
+    wrong = client.get("/health/ollama", headers={"X-API-Key": "not-a-key"})
+
+    assert first.json() == _OLLAMA_CHECK and second.json() == _OLLAMA_CHECK
+    assert "base_url" not in wrong.json() and wrong.json()["ok"] is True
+    assert probe.await_count == 3
+
+
+def test_health_ollama_failure_without_a_key_names_the_kind_of_error_only(monkeypatch):
+    _keys_required(monkeypatch)
+    failed = {
+        "ok": False,
+        "provider": "ollama",
+        "model": "qwen3.8:latest",
+        "base_url": "http://192.0.2.44:11434",
+        "discovery": {"active": None},
+        "error": "Ollama check failed (ConnectError); check server, model tag and timeout",
+    }
+    monkeypatch.setattr(llm_module, "check_ollama_connection", AsyncMock(return_value=failed))
+
+    body = client.get("/health/ollama").json()
+
+    assert body == {"ok": False, "provider": "ollama", "error": failed["error"]}
+
+
 def test_old_anthropic_health_endpoint_is_absent(monkeypatch):
     probe = AsyncMock()
     monkeypatch.setattr(llm_module, "check_ollama_connection", probe)

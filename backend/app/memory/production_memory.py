@@ -104,10 +104,12 @@ class MemoryManager:
         if not self.capability.allows(need):
             return nothing
         try:
-            return operation()
+            result = operation()
         except Exception as error:  # noqa: BLE001 - reported once, by the capability
             self.capability.note_failure(error, need)
             return nothing
+        self.capability.note_success()
+        return result
 
     @staticmethod
     def _embed(text: str, input_type: str):
@@ -212,6 +214,16 @@ class MemoryManager:
                 return [{**_observation_to_dict(o), "similarity": similarity} for o, similarity in results]
 
         return self._database(SEARCH, find, [])
+
+    def director_search_blocker(self) -> str | None:
+        """Why the director's retrieval has nothing to search with right now,
+        or None when a search can run. Reads state only: nothing is loaded,
+        checked or counted."""
+        if not self.capability.is_open(SEARCH):
+            return "the database is not ready for similarity search"
+        if not text_embedder.ready_without_loading():
+            return "the embedding model is not loaded yet"
+        return None
 
     def _director_query(self, text: str):
         """The query embedding for the director's path, or None when there is

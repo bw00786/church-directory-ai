@@ -359,6 +359,116 @@ def test_d05_the_gate_reopens_from_the_catalogs_and_says_so_once(bus):
     assert bus[1]["payload"]["blocker"] == "pgvector_not_installed"
 
 
+def _db_error(sqlstate):
+    """What SQLAlchemy raises for a statement the server answered with an error."""
+    error = RuntimeError("statement failed on db.internal.example")
+    error.orig = SimpleNamespace(sqlstate=sqlstate)
+    return error
+
+
+READY_SCHEMA = SchemaState(
+    has_table=True, columns=CORE, pgvector_installed="0.8.1", indexes=ALL_INDEXES
+)
+
+
+def test_d04_a_search_that_times_out_pauses_search_only_and_is_not_an_outage(bus):
+    clock, read = Clock(), Mock(return_value=READY_SCHEMA)
+    gate = MemoryCapability(read_schema=read, clock=clock)
+    gate.note_schema(READY_SCHEMA)
+
+    gate.note_failure(_db_error("57014"), SEARCH)  # statement_timeout
+
+    assert gate.state == "ready", "the server answered: it is not unreachable"
+    assert gate.allows(STORE) and not gate.allows(SEARCH)
+    status = gate.status()
+    assert status["paused"] == "search statements are failing (RuntimeError)"
+    assert status["can_store"] is True and status["next_check_seconds"] == 5.0
+    assert "db.internal.example" not in json.dumps(status)
+    read.assert_not_called()
+
+
+def test_d04_a_statement_that_keeps_failing_on_a_healthy_server_is_tried_less_and_less(bus):
+    clock, read = Clock(), Mock(return_value=READY_SCHEMA)
+    gate = MemoryCapability(read_schema=read, clock=clock)
+    gate.note_schema(READY_SCHEMA)
+
+    waits = []
+    for _ in range(8):
+        gate.note_failure(_db_error("57014"), SEARCH)
+        waits.append(gate.status()["next_check_seconds"])
+        clock.now += waits[-1]
+        assert gate.allows(SEARCH), "the catalogs look fine, so one more try is allowed"
+
+    assert waits == [5.0, 10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0]
+    assert read.call_count == 8, "one catalog read per wait, not one per director cycle"
+
+    gate.note_success()
+    gate.note_failure(_db_error("57014"), SEARCH)
+    assert gate.status()["next_check_seconds"] == 5.0, "a success starts the wait over"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [_db_error("22001"), _db_error("23505"), ValueError("bad vector"), KeyError("embedding")],
+    ids=["value too long", "unique violation", "caller bug", "missing key"],
+)
+def test_d04_the_callers_own_mistake_does_not_close_the_gate(bus, error):
+    gate = MemoryCapability(read_schema=Mock(side_effect=AssertionError("not asked")))
+    gate.note_schema(READY_SCHEMA)
+    bus.clear()
+
+    for _ in range(20):
+        gate.note_failure(error, STORE)
+
+    assert gate.ready and gate.allows(STORE) and gate.allows(SEARCH)
+    assert gate.not_counted_as_outage == 20 and gate.status()["paused"] is None
+    assert bus == [], "nothing to tell the operator about the database"
+
+
+@pytest.mark.parametrize(
+    "error, state",
+    [
+        (_db_error("08006"), "unavailable"),
+        (_db_error("57P01"), "unavailable"),
+        (_db_error("53300"), "unavailable"),
+        (_db_error(None), "unavailable"),
+        (TimeoutError(), "unavailable"),
+        (_db_error("42P01"), "migration_blocked"),
+        (_db_error("42883"), "migration_blocked"),
+    ],
+    ids=[
+        "connection failure",
+        "admin shutdown",
+        "too many connections",
+        "no answer",
+        "timeout",
+        "undefined table",
+        "undefined function",
+    ],
+)
+def test_d04_errors_are_sorted_by_what_they_say_about_the_database(bus, error, state):
+    gate = MemoryCapability(read_schema=Mock())
+
+    gate.note_failure(error, SEARCH)
+
+    assert gate.state == state and not gate.allows(SEARCH)
+
+
+def test_d05_a_new_problem_is_checked_soon_however_long_the_last_one_lasted(bus):
+    clock = Clock()
+    blocked = SchemaState(has_table=True, columns=CORE)  # no pgvector, for a long time
+    gate = MemoryCapability(read_schema=Mock(return_value=blocked), clock=clock)
+    gate.note_schema(blocked)
+    for _ in range(8):
+        clock.now += gate.status()["next_check_seconds"]
+        gate.allows(SEARCH)
+    assert gate.status()["next_check_seconds"] == 300.0
+
+    gate.note_failure(ConnectionError("refused"), STORE)
+
+    assert gate.state == "unavailable" and gate.status()["next_check_seconds"] == 5.0
+
+
 def test_only_one_caller_checks_at_a_time():
     clock = Clock()
     gate = MemoryCapability(read_schema=Mock(), clock=clock)
@@ -527,6 +637,15 @@ def test_readiness_row_for_memory(monkeypatch):
     )
     assert registry._memory()["status"] == "ok"
 
+    gate.note_failure(_db_error("57014"), SEARCH)
+    row = registry._memory()
+    assert row["status"] == "degraded" and row["state"] == "ready"
+    assert row["detail"] == "memory queries are failing and paused; store still works"
+    assert "db.internal.example" not in json.dumps(row)
+
+    gate.note_schema(READY_SCHEMA)
+    assert registry._memory()["status"] == "ok"
+
 
 # -- the embedder -------------------------------------------------------------------
 
@@ -638,7 +757,9 @@ def test_recording_an_observation_that_was_not_stored_is_a_503_not_a_200():
     answers = [None, {"id": "1", "category": "note", "text": "kept"}]
     api = FastAPI()
     api.include_router(memory_api.router)
-    api.dependency_overrides[get_memory_manager] = lambda: Mock(record_observation=lambda *a: answers.pop(0))
+    api.dependency_overrides[get_memory_manager] = lambda: Mock(
+        record_observation=lambda *a: answers.pop(0)
+    )
     http = TestClient(api)
 
     dropped = http.post("/api/memory/observations", json={"category": "note", "text": "lost"})
@@ -646,3 +767,30 @@ def test_recording_an_observation_that_was_not_stored_is_a_503_not_a_200():
 
     assert dropped.status_code == 503 and "not stored" in dropped.json()["detail"]
     assert stored.status_code == 200 and stored.json()["text"] == "kept"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"category": "note", "text": "x" * 20001},
+        {"category": "c" * 51, "text": "fine"},
+        {"category": "note", "text": "fine", "source": "s" * 101},
+    ],
+    ids=["text", "category", "source"],
+)
+def test_an_observation_too_long_to_store_is_refused_before_the_database_sees_it(body):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api import memory as memory_api
+    from app.dependencies import get_memory_manager
+
+    manager = Mock()
+    api = FastAPI()
+    api.include_router(memory_api.router)
+    api.dependency_overrides[get_memory_manager] = lambda: manager
+
+    response = TestClient(api).post("/api/memory/observations", json=body)
+
+    assert response.status_code == 422
+    manager.record_observation.assert_not_called()

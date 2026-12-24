@@ -85,6 +85,7 @@ class DirectorModel:
         self.load_seconds: Optional[float] = None
         self.warmup_seconds: Optional[float] = None
         self._recheck_at: Optional[float] = None
+        self._rechecks_asked = 0
 
     def reset(self) -> None:
         self.__init__(self._transport, self._clock)
@@ -121,10 +122,15 @@ class DirectorModel:
         if self._task is not None and not self._task.done():
             return
         self._recheck_at = None
+        # Set here, not when the task first runs: the cycle that starts the
+        # check must already wait for it.
+        self.state, self.detail = CHECKING, "reading the model list"
         self._task = asyncio.create_task(self.prepare())
 
     def recheck(self) -> None:
-        """Check and load again at the next cycle (the server moved)."""
+        """Check and load again at the next cycle (the server moved). Asked
+        while a check is running, it is honoured when that check ends."""
+        self._rechecks_asked += 1
         self._recheck_at = self._clock()
 
     async def stop(self) -> None:
@@ -139,6 +145,19 @@ class DirectorModel:
 
     async def prepare(self) -> str:
         """Check the server and the tag, then load the model. Never raises."""
+        from app.ai.prompt_builder import token_calibration
+
+        asked = self._rechecks_asked
+        # What was learned about the tokenizer belongs to the model that was
+        # loaded before; this one may be another.
+        token_calibration.reset()
+        try:
+            return await self._prepare()
+        finally:
+            if self._rechecks_asked != asked:
+                self._recheck_at = self._clock()
+
+    async def _prepare(self) -> str:
         self.state, self.detail = CHECKING, "reading the model list"
         try:
             await self.inspect()

@@ -6,7 +6,7 @@ import inspect
 from contextlib import asynccontextmanager
 from typing import Any, Callable, Sequence, Tuple, Union
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
@@ -396,12 +396,35 @@ async def health_ready():
     }
 
 
+# /health/ is served without a key. A caller who could not read a protected
+# path gets the verdict of the Ollama check and nothing that places the
+# server (address, discovery, model tag), and cannot make the model run more
+# often than this.
+_ANONYMOUS_OLLAMA_CHECK_SECONDS = 30.0
+_ANONYMOUS_OLLAMA_SHOWN = ("ok", "provider", "capabilities", "reply", "error")
+_anonymous_ollama: dict = {"at": None, "result": None}
+_anonymous_ollama_lock = asyncio.Lock()
+
+
+async def _anonymous_ollama_check(check: Callable[[], Any]) -> dict:
+    async with _anonymous_ollama_lock:
+        at, now = _anonymous_ollama["at"], asyncio.get_running_loop().time()
+        if at is None or now - at >= _ANONYMOUS_OLLAMA_CHECK_SECONDS:
+            result = await check()
+            shown = {key: result[key] for key in _ANONYMOUS_OLLAMA_SHOWN if key in result}
+            _anonymous_ollama.update(at=now, result=shown)
+        return _anonymous_ollama["result"]
+
+
 @app.get("/health/ollama")
-async def health_ollama():
+async def health_ollama(request: Request):
     """On-demand check of the local model and inference, not just configuration."""
     from app.agents.llm import check_ollama_connection
+    from app.security.auth import may_read_protected
 
-    return await check_ollama_connection()
+    if may_read_protected(request.scope):
+        return await check_ollama_connection()
+    return await _anonymous_ollama_check(check_ollama_connection)
 
 
 # Root endpoint
