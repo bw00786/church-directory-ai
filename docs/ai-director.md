@@ -509,6 +509,10 @@ Gated by `VISION_ENABLED` (off = byte-identical to pre-WO).
 - [`evidence.py`](../backend/app/vision/evidence.py) — registers `person_in_roi`
   corroboration and a `black`-frame veto with WO-CONF-1's evidence engine when
   present; otherwise verdicts go to `ServiceContext` only (one-line wire-up later).
+- A camera whose frame is stale, black or missing is reported to the model as
+  **unknown** (`person_present` and `person_in_roi` are `null`, `stale` is
+  set), never as an empty stage, and the prompt adds `No usable frame for:
+  <cameras>. That is not evidence the stage is empty; do not act on it.`
 
 ## Service state & plan
 
@@ -759,6 +763,18 @@ execution, not embedding quality; the local deployment still uses hashed vectors
 
 Rejected actions are logged and published as `AI_ACTION_REJECTED` on the event
 bus; they never reach hardware.
+
+An approved action whose equipment call fails (the switcher's session is
+gone, the camera or EasyWorship does not take the command) is published as
+`AI_ACTION_FAILED` with the reason `did not complete (<ErrorType>); the
+equipment may or may not have acted: check it before repeating`, and returned
+as approved but not executed, with `failed: true`. It is not counted for
+pacing, the rest of the cycle goes on, and
+`POST /director/ai/pending/{i}/approve` answers `executed: false` and
+`failed: true` with that reason; the panel shows "Not carried out". The cycle
+log records `failed` (or `failed_after_approval`), not `rejected`. It is not
+retried. See
+[operations-readiness.md](operations-readiness.md#failed-inputs-do-not-authorize-actions).
 
 ## Camera roles (PTZ)
 

@@ -1,0 +1,169 @@
+{
+  "status": "not_ready",
+  "version": "1.1.0",
+  "components": {
+    "database": {
+      "status": "ok",
+      "detail": "reachable in 3 ms",
+      "required": false
+    },
+    "memory": {
+      "status": "degraded",
+      "detail": "history is recorded; similarity search is off: pgvector is not installed on the database server",
+      "required": false
+    },
+    "atem": {
+      "status": "down",
+      "detail": "not connected: bridge running, no switcher session",
+      "required": true
+    },
+    "livestream": {
+      "status": "off",
+      "detail": "no stream telemetry yet",
+      "required": false
+    },
+    "cameras": {
+      "status": "ok",
+      "detail": "1/1 verified; 1/1 reachable",
+      "required": true
+    },
+    "easyworship": {
+      "status": "ok",
+      "detail": "RemoteDriver",
+      "required": true
+    },
+    "mixer": {
+      "status": "mock",
+      "detail": "mock meters",
+      "required": true
+    },
+    "audio": {
+      "status": "off",
+      "detail": "USB capture disabled (meter feed only)",
+      "required": false
+    },
+    "ollama": {
+      "status": "ok",
+      "detail": "configured (static)",
+      "required": false
+    },
+    "ai_director": {
+      "status": "ok",
+      "detail": "mode assisted",
+      "required": false
+    },
+    "slide_verification": {
+      "status": "off",
+      "detail": "disabled",
+      "required": false
+    },
+    "vision": {
+      "status": "ok",
+      "detail": "1/1 inputs ready",
+      "required": false
+    },
+    "voice": {
+      "status": "off",
+      "detail": "disabled",
+      "required": false
+    }
+  },
+  "checks": {
+    "api": "ok"
+  },
+  "capabilities": {
+    "manual_control": {
+      "label": "Manual control from the app",
+      "state": "unavailable",
+      "detail": "atem down",
+      "needs": [
+        "atem"
+      ],
+      "uses": [
+        "cameras"
+      ]
+    },
+    "vision_framing": {
+      "label": "Vision-based framing",
+      "state": "available",
+      "detail": "",
+      "needs": [
+        "vision",
+        "cameras"
+      ],
+      "uses": []
+    },
+    "audio_cues": {
+      "label": "Audio-driven cues",
+      "state": "mock",
+      "detail": "mixer mock, audio off",
+      "needs": [
+        "mixer"
+      ],
+      "uses": [
+        "audio"
+      ]
+    },
+    "presentation": {
+      "label": "Presentation (slides)",
+      "state": "available",
+      "detail": "slide_verification off",
+      "needs": [
+        "easyworship"
+      ],
+      "uses": [
+        "slide_verification"
+      ]
+    },
+    "stream_telemetry": {
+      "label": "Stream telemetry",
+      "state": "disabled",
+      "detail": "atem down, livestream off",
+      "needs": [
+        "atem",
+        "livestream"
+      ],
+      "uses": []
+    },
+    "memory": {
+      "label": "Production memory",
+      "state": "degraded",
+      "detail": "memory degraded",
+      "needs": [
+        "database"
+      ],
+      "uses": [
+        "memory"
+      ]
+    },
+    "advisory_ai": {
+      "label": "Advisory AI",
+      "state": "available",
+      "detail": "",
+      "needs": [
+        "ollama",
+        "ai_director"
+      ],
+      "uses": []
+    }
+  },
+  "blocking": [
+    {
+      "component": "atem",
+      "reason": "down"
+    },
+    {
+      "component": "mixer",
+      "reason": "required, but running as a mock"
+    }
+  ],
+  "mock": [
+    "mixer"
+  ],
+  "required": [
+    "atem",
+    "cameras",
+    "easyworship",
+    "mixer"
+  ]
+}

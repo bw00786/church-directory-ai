@@ -207,11 +207,15 @@ app/
 │   ├── network.py       # Router/DNS/ingest/ATEM probes from this PC
 │   ├── monitor.py       # Poll loop, LIVESTREAM_* events, incidents
 │   ├── preflight.py     # Pre-service stream check
+│   ├── system_preflight.py   # Read-only whole-system check (GET /system/preflight)
 │   ├── atem_troubleshoot.py  # Layered ATEM diagnosis + next steps
 │   └── remediation.py   # Confirmed fixes: reconnect bridge, restart stream
 │
 ├── health/
-│   └── registry.py      # /health/ready component aggregation
+│   ├── registry.py      # /health/ready component aggregation
+│   ├── capabilities.py  # What the room can do; required vs optional; the verdict
+│   ├── transitions.py   # COMPONENT_HEALTH: first failure, sustained, recovery
+│   └── retries.py       # Retry count / next retry read from each transport
 │
 ├── cameras/             # Camera abstraction layer
 │   ├── models.py        # Camera state models

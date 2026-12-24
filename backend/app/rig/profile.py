@@ -326,6 +326,26 @@ class FollowerSpec(_Strict):
     roles: Optional[list[str]] = None  # transcript roles it listens to
 
 
+class ReadinessSpec(_Strict):
+    """Which components a service cannot start without. ``None`` keeps the
+    older rule (anything down blocks readiness; nothing is optional)."""
+
+    required: Optional[list[str]] = None
+
+    @field_validator("required")
+    @classmethod
+    def _known_components(cls, value: Optional[list[str]]) -> Optional[list[str]]:
+        if value is None:
+            return None
+        from app.health.capabilities import COMPONENTS, unknown_components
+
+        names = [name.strip().lower() for name in value if name and name.strip()]
+        unknown = unknown_components(names)
+        if unknown:
+            raise ValueError(f"unknown component(s) {', '.join(unknown)} (components: {', '.join(COMPONENTS)})")
+        return list(dict.fromkeys(names))
+
+
 class ChurchSpec(_Strict):
     name: str = DEFAULT_CHURCH_NAME
     timezone: Optional[str] = None  # IANA name; None = the PC's local zone
@@ -352,6 +372,7 @@ class RigProfile(_Strict):
     # cue id (or "id1,id2" for a heading that expands to several cues) -> regexes
     heading_synonyms: dict[str, list[str]] = Field(default_factory=dict)
     follower: FollowerSpec = Field(default_factory=FollowerSpec)
+    readiness: ReadinessSpec = Field(default_factory=ReadinessSpec)
 
     # Where this profile came from; not part of the YAML.
     source: Literal["defaults", "file", "memory"] = Field("defaults", exclude=True)
@@ -461,6 +482,14 @@ class RigProfile(_Strict):
 
     def mixer_channel(self, role: str) -> Optional[int]:
         return self.mixer.roles.get((role or "").strip().lower())
+
+    def required_components(self) -> Optional[list[str]]:
+        """Components readiness depends on (profile, else
+        READINESS_REQUIRED_COMPONENTS); ``None`` when neither says."""
+        if self.readiness.required is not None:
+            return list(self.readiness.required)
+        named = _split_csv_ordered(getattr(settings, "readiness_required_components", ""))
+        return [name.lower() for name in named] or None
 
     def follower_cue_ids(self) -> set[str]:
         """Cue ids during which the slide follower may advance (profile, else SONG_FOLLOWER_CUES)."""

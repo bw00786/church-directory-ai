@@ -109,9 +109,14 @@ docker compose up -d          # PostgreSQL (first time; optional but recommended
 ### Before every service
 
 About 20 minutes before worship, press **Check** on the System Status panel's
-*Pre-service stream check* row. It confirms a stream key is set on the ATEM
+*Pre-service check (changes nothing)* row, or run `.\scripts\preflight.ps1`.
+It reads every part of the system (camera route and fresh frame, PTZ,
+switcher session, mixer, audio device, EasyWorship, database, model) and
+changes nothing; a mock is reported as a mock, never as a pass. Its
+livestream group confirms a stream key is set on the ATEM
 (keys have been lost across an ATEM power cycle) and that the router, DNS and
-streaming server answer. Then start a short test stream and watch the ATEM
+streaming server answer. See [operations-runbook.md](operations-runbook.md).
+Then start a short test stream and watch the ATEM
 timer advance: only that proves the ATEM itself can reach the internet. After
 any ATEM configuration change, use **File > Save Startup State** in ATEM
 Software Control. Turn on **Desktop alerts** in the Livestream panel once

@@ -26,7 +26,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Deque, Dict, Optional
+from typing import Any, Callable, Deque, Dict, Optional
 
 from app.domain.observations import AudioObservation
 from app.domain.service_plan import ServicePlan, build_default_service_plan
@@ -55,6 +55,12 @@ class TranscriptLine:
     t_start: Optional[float] = None
     t_end: Optional[float] = None
     is_singing: bool = False
+
+
+def _was_analysed(observation: "VisionObservation") -> bool:
+    """Was a person looked for in the frame behind this observation? Not when
+    there was no fresh frame, and not in a black one."""
+    return not observation.stale and observation.frame_health not in ("no_frame", "black")
 
 
 @dataclass
@@ -149,22 +155,22 @@ class ServiceContext:
     ) -> bool:
         """Back-fill timing/singing on the newest transcript line matching role+text
         (the TRANSCRIPT bus event carries fields the AudioObservation does not)."""
-        for line in reversed(self.transcript):
-            if line.speaker_role == role and line.text == text:
-                if confidence is not None:
-                    line.confidence = float(confidence)
-                if t_start is not None:
-                    line.t_start = float(t_start)
-                if t_end is not None:
-                    line.t_end = float(t_end)
-                if is_singing is not None:
-                    line.is_singing = bool(is_singing)
-                    entry = self.speaking_roles.get(role)
-                    if entry is not None:
-                        entry["is_singing"] = bool(is_singing)
-                self._touch()
-                return True
-        return False
+        line = next((ln for ln in reversed(self.transcript) if ln.speaker_role == role and ln.text == text), None)
+        if line is None:
+            return False
+        for name, value in (("confidence", confidence), ("t_start", t_start), ("t_end", t_end)):
+            if value is not None:
+                setattr(line, name, float(value))
+        if is_singing is not None:
+            self._mark_singing(line, role, bool(is_singing))
+        self._touch()
+        return True
+
+    def _mark_singing(self, line: Any, role: str, singing: bool) -> None:
+        line.is_singing = singing
+        entry = self.speaking_roles.get(role)
+        if entry is not None:
+            entry["is_singing"] = singing
 
     def set_speaking(
         self, role: str, speaking: bool, at: Optional[float] = None, *, available: bool = True
@@ -262,9 +268,12 @@ class ServiceContext:
         program = self.vision.get("program")
         cameras = {
             key: {
-                "person_present": obs.person_present,
-                "person_in_roi": obs.person_in_roi,
+                # Nobody was looked for in a frame that is missing, old or
+                # black: that is "unknown", never "nobody there".
+                "person_present": obs.person_present if _was_analysed(obs) else None,
+                "person_in_roi": obs.person_in_roi if _was_analysed(obs) else None,
                 "frame_health": obs.frame_health,
+                "stale": bool(obs.stale),
             }
             for key, obs in self.vision.items()
             if key != "program"

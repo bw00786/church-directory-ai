@@ -244,6 +244,17 @@ class Settings(BaseSettings):
     network_gateway_ip: str = ""
     network_dns_probe_host: str = "www.google.com"
     network_probe_timeout_seconds: float = 3.0
+    # Readiness (app/health). Components a service cannot start without, as a
+    # comma-separated list (database, atem, cameras, easyworship, mixer, ...);
+    # `readiness.required` in rig.yaml wins. Empty keeps the older rule:
+    # anything down means not ready and nothing is optional.
+    readiness_required_components: str = ""
+    # The health watch publishes one COMPONENT_HEALTH event when a component
+    # starts failing, one when it has failed for this long, and one when it
+    # recovers. 0 for the interval switches the watch off.
+    health_watch_interval_seconds: float = Field(default=10.0, ge=0, le=600)
+    health_sustained_seconds: float = Field(default=60.0, ge=1, le=3600)
+    health_reminder_seconds: float = Field(default=300.0, ge=30, le=86400)
     # ATEM IP resolver: the switcher takes a new DHCP address when power-cycled,
     # so discover it by MAC on the configured subnets instead of pinning ATEM_IP.
     atem_resolve_enabled: bool = True

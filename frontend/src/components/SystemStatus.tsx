@@ -1,4 +1,5 @@
 import React, { useCallback, useState } from 'react'
+import Alert from '@mui/material/Alert'
 import Button from '@mui/material/Button'
 import Card from '@mui/material/Card'
 import CardContent from '@mui/material/CardContent'
@@ -10,7 +11,14 @@ import Typography from '@mui/material/Typography'
 import MonitorHeartIcon from '@mui/icons-material/MonitorHeart'
 
 import { apiFetch } from '@/api/client'
-import { COMPONENT_LABELS, type ComponentStatus, useHealth } from '@/hooks/useHealth'
+import {
+  COMPONENT_LABELS,
+  type CapabilityState,
+  type ComponentStatus,
+  type PreflightStatus,
+  type ReadyResponse,
+  useHealth,
+} from '@/hooks/useHealth'
 
 type ChipColor = 'success' | 'warning' | 'error' | 'default' | 'info'
 
@@ -23,23 +31,39 @@ const COLOR: Record<ComponentStatus | 'unknown', ChipColor> = {
   unknown: 'default',
 }
 
+// Switched off, working against a mock, limping and broken each get their
+// own colour and their own word: none of them is shown as plain "working".
+const CAPABILITY_COLOR: Record<CapabilityState, ChipColor> = {
+  available: 'success',
+  mock: 'info',
+  disabled: 'default',
+  degraded: 'warning',
+  unavailable: 'error',
+}
+
 interface PreflightCheck {
   id: string
+  group?: string
   label: string
-  status: 'pass' | 'warn' | 'fail'
+  status: PreflightStatus
   detail: string
+  required?: boolean
 }
 
 interface PreflightResponse {
-  status: 'pass' | 'warn' | 'fail'
+  status: PreflightStatus
   checks: PreflightCheck[]
+  nothing_changed?: string[]
 }
 
-const PREFLIGHT_COLOR: Record<PreflightCheck['status'], ChipColor> = {
+const PREFLIGHT_COLOR: Record<PreflightStatus, ChipColor> = {
   pass: 'success',
   warn: 'warning',
   fail: 'error',
+  skip: 'default',
 }
+
+const label = (key: string) => COMPONENT_LABELS[key] ?? key
 
 interface OllamaResponse {
   ok?: boolean
@@ -49,10 +73,42 @@ interface OllamaResponse {
 }
 
 /**
- * Pre-service checklist: one row per backend component from GET /health/ready
- * (database, ATEM, cameras, EasyWorship, mixer, audio, Ollama, AI Director,
- * slide verification, voice, livestream) plus an on-demand Ollama inference
- * test and the pre-service livestream check (POST /atem/stream/preflight).
+ * Why the system is not ready, which components are mocks, and what the room
+ * can do. Renders nothing for an answer that carries none of these (an older
+ * backend, or no answer yet).
+ */
+function ReadinessSummary({ ready }: { ready: ReadyResponse | null }) {
+  const blocking = ready?.blocking ?? []
+  const mocked = ready?.mock ?? []
+  const capabilities = Object.entries(ready?.capabilities ?? {})
+  return (
+    <>
+      {blocking.length > 0 && (
+        <Alert severity="error" sx={{ py: 0 }}>
+          Not ready: {blocking.map((b) => `${label(b.component)} ${b.reason}`).join('; ')}
+        </Alert>
+      )}
+      {mocked.length > 0 && (
+        <Alert severity="info" sx={{ py: 0 }}>
+          Mock in use, not the real equipment: {mocked.map(label).join(', ')}
+        </Alert>
+      )}
+      {capabilities.length > 0 && <Typography variant="overline">What the room can do</Typography>}
+      {capabilities.map(([key, c]) => (
+        <Row key={key} label={c.label} level={CAPABILITY_COLOR[c.state] ?? 'default'} text={c.state} tooltip={c.detail || undefined} />
+      ))}
+      {capabilities.length > 0 && <Typography variant="overline">Components</Typography>}
+    </>
+  )
+}
+
+/**
+ * Pre-service checklist from GET /health/ready: what the room can do, then
+ * one row per backend component (database, ATEM, cameras, EasyWorship, mixer,
+ * audio, Ollama, AI Director, slide verification, voice, livestream), plus an
+ * on-demand Ollama inference test and the whole-system pre-service check
+ * (GET /system/preflight). Everything here is a read: no button on this panel
+ * moves a camera, cuts, starts or stops the stream, or changes the mixer.
  */
 export function SystemStatus() {
   const { ready, backendDown } = useHealth()
@@ -65,12 +121,13 @@ export function SystemStatus() {
   const [preflightError, setPreflightError] = useState<string | null>(null)
   const [checking, setChecking] = useState(false)
 
-  // Pre-service livestream check: stream key, service, router, DNS, ingest, ATEM ping.
+  // Whole-system pre-service check: camera route and frames, PTZ, ATEM session,
+  // mixer and audio device, EasyWorship, database, model, and the livestream path.
   const runPreflight = useCallback(async () => {
     setChecking(true)
     setPreflightError(null)
     try {
-      const res = await apiFetch('/atem/stream/preflight', { method: 'POST' })
+      const res = await apiFetch('/system/preflight')
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
       setPreflight((await res.json()) as PreflightResponse)
     } catch (e) {
@@ -114,10 +171,12 @@ export function SystemStatus() {
       />
       <CardContent>
         <Stack spacing={1}>
+          <ReadinessSummary ready={ready} />
           <Row label="Backend API" level={backendDown ? 'error' : ready ? 'success' : 'default'} text={backendDown ? 'offline' : ready ? 'online' : 'checking'} />
           {[...order, ...extra].map((key) => {
             const c = components[key]
-            return <Row key={key} label={COMPONENT_LABELS[key] ?? key} level={COLOR[c.status] ?? 'default'} text={c.status} tooltip={c.detail} />
+            const name = c.required === false ? `${label(key)} (optional)` : label(key)
+            return <Row key={key} label={name} level={COLOR[c.status] ?? 'default'} text={c.status} tooltip={c.detail} />
           })}
           <Row
             label="Ollama inference"
@@ -130,7 +189,7 @@ export function SystemStatus() {
             }
           />
           <Row
-            label="Pre-service stream check"
+            label="Pre-service check (changes nothing)"
             level={preflightError ? 'error' : preflight ? PREFLIGHT_COLOR[preflight.status] : 'default'}
             text={preflightError ?? preflight?.status ?? 'not run'}
             action={
@@ -140,7 +199,13 @@ export function SystemStatus() {
             }
           />
           {preflight?.checks.map((c) => (
-            <Row key={c.id} label={`  ${c.label}`} level={PREFLIGHT_COLOR[c.status]} text={c.status} tooltip={c.detail} />
+            <Row
+              key={c.id}
+              label={`  ${c.label}${c.required === false ? ' (optional)' : ''}`}
+              level={PREFLIGHT_COLOR[c.status] ?? 'default'}
+              text={c.status}
+              tooltip={c.detail}
+            />
           ))}
         </Stack>
       </CardContent>

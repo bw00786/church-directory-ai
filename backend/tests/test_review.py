@@ -93,6 +93,17 @@ def test_aggregate_totals():
     assert totals["rehearsals"] == 0
 
 
+def test_an_equipment_failure_is_counted_on_its_own_and_not_as_a_rejection():
+    records = RECORDS + [
+        _action(5, "failed", "did not complete (ConnectionError)", type_="ATEM_CUT", target=None),
+        _action(5.1, "failed_after_approval", "did not complete (ConnectionError)"),
+    ]
+    proposals = aggregate(DAY, records, EVENTS, include_operator=False)["totals"]["proposals"]
+    assert proposals["by_status"]["failed"] == 1
+    assert proposals["by_status"]["failed_after_approval"] == 1
+    assert proposals["rejected"] == 2 and proposals["executed"] == 2, "neither count moved"
+
+
 def test_timeline_is_sorted_and_compact():
     body = aggregate(DAY, RECORDS, EVENTS, include_operator=False)
     timeline = body["timeline"]

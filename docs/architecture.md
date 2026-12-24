@@ -308,8 +308,21 @@ JSON structured logs with:
   Director, slide verification, voice. Each reports `ok` / `mock` / `off` / `degraded` / `down`
   with a one-line detail; the top-level `status` is `ready`, `degraded` or
   `not_ready`. Never triggers inference. The operator UI's status chip and the
-  System Status checklist poll this every 5 s.
+  System Status checklist poll this every 5 s. It also reports `capabilities`
+  (what the room can do: manual control, vision-based framing, audio-driven
+  cues, presentation, stream telemetry, memory, advisory AI; each `available`,
+  `degraded`, `unavailable`, `disabled` or `mock`), `blocking` (why it is not
+  ready), `mock` (components answering from a mock) and `required` (the
+  components the rig profile says this room needs). See
+  [operations-readiness.md](operations-readiness.md).
 - `GET /health/ollama` — on-demand bounded inference against the configured model.
+- `GET /system/preflight` — read-only pre-service check of the whole system
+  (key required): camera route and fresh frame, PTZ, switcher session, mixer,
+  audio device, EasyWorship, database and migration, model and latency,
+  livestream, configuration, CPU and memory. It changes nothing.
+- `GET /system/health/events` — component failures and recoveries since
+  startup (key required). Each is also a `COMPONENT_HEALTH` event on the bus:
+  first failure, sustained failure and recovery, with one correlation id.
 
 ```http
 GET /health/ready

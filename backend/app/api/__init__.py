@@ -1,7 +1,7 @@
 """API module initialization."""
 
 from fastapi import FastAPI
-from . import atem, cameras, production, streaming, agents, websocket, vision, director, easyworship, identity, memory, assistant, learning, rig, setup
+from . import atem, cameras, production, streaming, agents, websocket, vision, director, easyworship, identity, memory, assistant, learning, rig, setup, system
 
 def register_routes(app: FastAPI):
     """Register all API routes."""
@@ -23,5 +23,6 @@ def register_routes(app: FastAPI):
     app.include_router(learning.router)
     app.include_router(rig.router)
     app.include_router(setup.router)
+    app.include_router(system.router)
 
 __all__ = ["register_routes"]

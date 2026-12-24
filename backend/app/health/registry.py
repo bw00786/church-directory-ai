@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 from app.config import settings
+from app.health import capabilities
 from app.logging_config import get_logger
 from app.vision.input_states import STATE_CONNECTING, STATE_DISABLED, STATE_READY
 
@@ -37,8 +38,9 @@ def _safe(name: str, fn: Callable[[], dict]) -> dict:
     try:
         return fn()
     except Exception as exc:  # noqa: BLE001 - a failing probe is itself a finding
-        logger.warning("health probe failed", component=name, error=str(exc))
-        # The exception text can hold an address or a path; its type is enough here.
+        # The exception text can hold an address, a path or a connection
+        # string: its type is all that is logged or reported.
+        logger.warning("health probe failed", component=name, error=type(exc).__name__)
         return _component("degraded", f"probe failed: {type(exc).__name__}")
 
 
@@ -111,6 +113,14 @@ def _cameras() -> dict:
 def _camera_component(cameras: list[dict]) -> dict:
     if not cameras:
         return _component("off", "no cameras configured", cameras=[])
+    # This row is public: each camera's condition, not its address.
+    public = [{key: value for key, value in camera.items() if key != "host"} for camera in cameras]
+    # A ``driver: mock`` camera is registered and never dialled. It is a
+    # mock, not a camera that is down; real cameras beside it are judged
+    # on their own.
+    cameras = [c for c in cameras if c.get("host") != "mock"]
+    if not cameras:
+        return _component("mock", "mock cameras; no PTZ camera is connected", cameras=public)
     connected = [c for c in cameras if c.get("connected")]
     reachable = [c for c in cameras if c.get("reachable")]
     unchecked = [
@@ -126,8 +136,6 @@ def _camera_component(cameras: list[dict]) -> dict:
     detail = f"{len(connected)}/{len(cameras)} verified; {len(reachable)}/{len(cameras)} reachable"
     if unchecked:
         detail += f"; {len(unchecked)} need a fresh probe"
-    # This row is public: each camera's condition, not its address.
-    public = [{key: value for key, value in camera.items() if key != "host"} for camera in cameras]
     return _component(status, detail, cameras=public)
 
 
@@ -375,14 +383,54 @@ def component_health() -> Dict[str, dict]:
     return {name: _safe(name, probe) for name, probe in PROBES.items()}
 
 
-def overall_status(components: Dict[str, dict]) -> str:
-    """``ready`` when nothing is down, ``degraded`` when something is degraded, else ``not_ready``."""
-    statuses = {c.get("status") for c in components.values()}
-    if "down" in statuses:
-        return "not_ready"
-    if "degraded" in statuses:
-        return "degraded"
-    return "ready"
+def overall_status(components: Dict[str, dict], required: Optional[Sequence[str]] = None) -> str:
+    """``ready`` when nothing is down, ``degraded`` when something is degraded, else ``not_ready``.
+
+    With ``required`` (the rig's list) only those components can make the
+    system ``not_ready``, and they must be really working: see
+    :func:`app.health.capabilities.blocking`."""
+    return capabilities.verdict(components, required)
+
+
+def required_components() -> Optional[List[str]]:
+    """The rig's list of components a service cannot start without, or None."""
+    try:
+        from app.rig.profile import rig
+
+        return rig().required_components()
+    except Exception as exc:  # noqa: BLE001 - a broken profile must not take readiness down with it
+        logger.warning("health: rig profile unreadable", error=type(exc).__name__)
+        return None
+
+
+def build_report(components: Dict[str, dict], required: Optional[Sequence[str]]) -> dict:
+    """The readiness answer for these rows: the verdict, what blocks it,
+    what is mocked, and what the room can do. Fixed wording throughout."""
+    rows = {
+        name: {**row, "required": capabilities.is_required(name, required)} for name, row in components.items()
+    }
+    return {
+        "status": capabilities.verdict(components, required),
+        "components": rows,
+        "capabilities": capabilities.capability_report(components),
+        "blocking": capabilities.blocking(components, required),
+        "mock": capabilities.mocked(components),
+        "required": "all" if required is None else list(required),
+    }
+
+
+async def readiness_report() -> dict:
+    """Read every component, tell the health watch, and build the report."""
+    from app.health.retries import retry_state
+    from app.health.transitions import health_watch
+
+    components = await component_health_async()
+    required = required_components()
+    try:
+        health_watch.observe(components, required, retry_state())
+    except Exception as exc:  # noqa: BLE001 - the watch must never cost the caller its answer
+        logger.warning("health watch failed", error=type(exc).__name__)
+    return build_report(components, required)
 
 
 async def component_health_async() -> Dict[str, dict]:

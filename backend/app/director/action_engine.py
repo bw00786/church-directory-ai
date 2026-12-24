@@ -183,10 +183,16 @@ class ActionEngine:
             return self._speaking_since.get(role, now) if role in roles else None
         entry = roles.get(role) if isinstance(roles, dict) else None
         if isinstance(entry, dict) and "speaking" in entry:
-            if not entry.get("speaking"):
-                return None
-            since = _seconds_since(entry.get("since"), now_mono=now, now_wall=time.time())
-            return now - since if since is not None else self._speaking_since.get(role, now)
+            return self._since_from_entry(entry, role, now)
+        return self._since_from_events(role, now)
+
+    def _since_from_entry(self, entry: dict, role: str, now: float) -> Optional[float]:
+        if not entry.get("speaking"):
+            return None
+        since = _seconds_since(entry.get("since"), now_mono=now, now_wall=time.time())
+        return now - since if since is not None else self._speaking_since.get(role, now)
+
+    def _since_from_events(self, role: str, now: float) -> Optional[float]:
         if role in self._speaking_since:
             return self._speaking_since[role]
         obs = service_context.last_observation
@@ -312,7 +318,10 @@ class ActionEngine:
         event_bus.publish(
             {"event": "AI_ACTION_APPROVED", "payload": action.model_dump(mode="json")}
         )
-        detail = await self._dispatch(action)
+        try:
+            detail = await self._dispatch(action)
+        except Exception as error:  # noqa: BLE001 - the equipment refused or did not answer
+            return self._failed(action, error)
         self._record_paced(action, self._clock())
         self.policy_engine.record_action(action.type.value, 0)
         service_context.record_action(f"{action.type.value}: {detail}")
@@ -326,6 +335,29 @@ class ActionEngine:
         # A slide command that never left this app was not executed.
         executed = getattr(detail, "executed", True)
         return ActionResult(action=action, approved=True, executed=executed, detail=str(detail))
+
+    def _failed(self, action: DirectorAction, error: Exception) -> ActionResult:
+        """The equipment refused the command or did not answer. That is this
+        action's outcome, not a reason to abandon the cycle: the other
+        actions, and the operator's manual control, carry on.
+
+        Whether anything reached the equipment is not known, so it is not
+        recorded as done, and it sets no pacing clock: a switcher that is
+        down must not hold back a camera move. The error's text can hold an
+        address; its type is what is reported."""
+        reason = (
+            f"did not complete ({type(error).__name__}); the equipment may or may not have "
+            "acted: check it before repeating"
+        )
+        logger.warning(
+            "AI action failed", type=action.type.value, target=action.target, error=type(error).__name__
+        )
+        event_bus.publish(
+            {"event": "AI_ACTION_FAILED", "payload": {**action.model_dump(mode="json"), "reason": reason}}
+        )
+        return ActionResult(
+            action=action, approved=True, executed=False, detail=reason, failed=True
+        )
 
     async def _dispatch(self, action: DirectorAction) -> str:
         handler = self._HANDLERS.get(action.type)

@@ -65,3 +65,6 @@ class ActionResult(BaseModel):
     # speech boundary): try again next tick" -- not a rejection.
     held: bool = False
     held_reason: Optional[str] = None
+    # failed=True means the equipment call raised: approved, not recorded as
+    # done, and not a rejection. Whether the equipment acted is not known.
+    failed: bool = False

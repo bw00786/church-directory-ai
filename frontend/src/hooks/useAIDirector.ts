@@ -116,6 +116,13 @@ async function getJSON<T>(path: string): Promise<T> {
   return res.json()
 }
 
+export interface ApprovalResult {
+  approved?: boolean
+  executed?: boolean
+  failed?: boolean
+  detail?: string
+}
+
 async function postJSON<T>(path: string, body?: unknown): Promise<T> {
   const res = await apiFetch(path, {
     method: 'POST',
@@ -169,10 +176,13 @@ export function useAIDirector(pollMs = 3000) {
     return state
   }, [refresh])
 
+  // The answer says whether the action was carried out: an approval the
+  // equipment did not take comes back with executed=false and the reason.
   const approve = useCallback(
     async (id: string) => {
-      await postJSON(`/director/ai/pending/${encodeURIComponent(id)}/approve`)
+      const result = await postJSON<ApprovalResult>(`/director/ai/pending/${encodeURIComponent(id)}/approve`)
       await refresh()
+      return result
     },
     [refresh],
   )

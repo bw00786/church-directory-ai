@@ -115,8 +115,12 @@ medium confidence.
 ## Pre-service check
 
 About 20 minutes before worship, press **Check** on the System Status panel's
-**Pre-service stream check** row, call `POST /atem/stream/preflight`, or ask
-the assistant to "run the stream preflight". It checks:
+**Pre-service check (changes nothing)** row. That runs the whole-system check
+(`GET /system/preflight`, see
+[operations-readiness.md](operations-readiness.md#pre-service-check)), which
+includes the stream checks below as its `livestream` group. To run the stream
+part alone, call `POST /atem/stream/preflight` or ask the assistant to "run
+the stream preflight". It checks:
 
 - the bridge reports stream telemetry
 - a streaming service and server are configured
